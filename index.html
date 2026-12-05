@@ -282,8 +282,8 @@
     <button class="btn-sm primary" id="btnConn">連線 BLE</button>
     <button class="btn-sm danger" id="btnDisc" disabled>斷線</button>
     <span class="pill" id="status">未連線</span>
-    <span class="pill" id="txHex">TX: 0x00</span>
-    <span class="pill" id="rttPill">ACK: --</span>
+    <span class="pill" id="txHex">目標：0x00</span>
+    <button class="pill" id="rttPill" type="button">寫入：--</button>
     <div class="spacer"></div>
     <button class="btn-sm" id="btnMode">模式: 車體+機構</button>
     <button class="btn-sm" id="btnSettings">設定</button>
@@ -299,7 +299,7 @@
       <path d="M16,38 Q32,48 48,38 Q40,50 32,50 Q24,50 16,38 Z" fill="#f5f3ff"/>
     </svg>
     <span class="ble-dot" id="floatBleDot" title="BLE 狀態"></span>
-    <span class="pill" id="floatRtt" style="padding:2px 6px; font-size:11px;">--ms</span>
+    <button class="pill" id="floatRtt" type="button" style="padding:2px 6px; font-size:11px;">寫入：--</button>
     <button class="float-btn" id="btnFloatMenu" title="展開工具列">☰ 選單</button>
     <button class="float-btn" id="btnFloatSettings" title="設定">⚙</button>
   </div>
@@ -360,6 +360,7 @@
             <span>反向煞車脈衝 (ms，0=關)：</span>
             <input type="number" id="numBrakeMs" min="0" max="150" step="5" style="width:84px;" />
           </label>
+          <small>連線較慢時直接停車。反向煞車會持續到車收到停止指令。</small>
           <h4 style="margin:6px 0 2px; font-size:13px;">馬達 Bit 配對與方向</h4>
           <div id="mapRows"></div>
         </div>
@@ -439,10 +440,11 @@ const DEFAULT_SETTINGS = {
 };
 
 function loadSettings() {
-  const raw = loadJSON("ptbc_a01_ui_v1", DEFAULT_SETTINGS);
+  const raw = loadJSON("ptbc_a01_ui_v1", {});
   return {
     ...DEFAULT_SETTINGS,
     ...raw,
+    auxLayout: raw.auxLayout || (raw.m3Only ? "m3" : DEFAULT_SETTINGS.auxLayout),
     m3p: { ...DEFAULT_SETTINGS.m3p, ...(raw.m3p || {}) },
     m3n: { ...DEFAULT_SETTINGS.m3n, ...(raw.m3n || {}) },
   };
@@ -491,26 +493,23 @@ function normalizeKeyMap(raw) {
 let keyMap = normalizeKeyMap(loadJSON(STORAGE_KEY, DEFAULT_MAP));
 let uiSettings = loadSettings();
 let mode = "drive"; // "drive" | "raw"
-let device = null;
-let txChar = null;
-let timerId = null;
-let inFlight = false;
-let wakeLock = null;
+let connection = null;
 let driveFast = true; // true=快 (100%), false=慢 (40%, 40ms ON / 60ms OFF @ 10Hz)
 let nudgeMode = false; // 微動模式: 點一下只轉設定毫秒數
 let stepMode = false; // 步進模式: 點一下走一步，按住固定節奏一步一步連發
-let tickPhase = 0;
-let brakeMask = 0;
+let brake = null;
 let brakeTimer = null;
-const driveHoldCancelers = new Set();
+const holdCancelers = new Map();
 
-function clearAllDriveHolds() {
-  for (const fn of driveHoldCancelers) fn();
+function cancelHolds(target) {
+  for (const { cancel, targetMap } of holdCancelers.values()) {
+    if (!target || targetMap === target) cancel();
+  }
 }
 
 function clearBrake() {
   if (brakeTimer) { clearTimeout(brakeTimer); brakeTimer = null; }
-  brakeMask = 0;
+  brake = null;
 }
 
 function invertDriveBits(mask) {
@@ -553,167 +552,175 @@ function computeMasks() {
   for (const bits of activeDrive.values()) d |= bits;
   let a = 0;
   for (const bits of activeAux.values()) a |= bits;
-  const effDrive = d || brakeMask;
+  const effDrive = d || brake?.bits || 0;
   const combined = guardPairs(effDrive | a);
   return { drive: guardPairs(effDrive) & combined, aux: guardPairs(a) & combined, combined };
-}
-
-function updateTxUI() {
-  const { combined } = computeMasks();
-  document.getElementById("txHex").textContent = "TX: 0x" + combined.toString(16).padStart(2, "0").toUpperCase();
 }
 
 const rttPill = document.getElementById("rttPill");
 const floatRtt = document.getElementById("floatRtt");
 const toHex = (b) => "0x" + (b & 0xff).toString(16).padStart(2, "0").toUpperCase();
 
-let desiredByte = 0;
-let ackedByte = -1;
-let forceNextTx = false;
-let confirmTimer = null;
-const cmdQueue = []; // 保證每次按下與放開依序送達，不會在 inFlight 期間被覆蓋吃掉
-let dropCount = 0;
-let lastFailByte = null;
-let lastAckedCmd = null;
-let lastAckedRtt = 0;
+const writePills = [rttPill, floatRtt];
+let writeFailures = 0;
+let lastWrite = null;
 
-function updateRttUI(val, ms = 0, ok = true) {
-  if (val === null) {
-    dropCount = 0;
-    lastFailByte = null;
-    lastAckedCmd = null;
-    lastAckedRtt = 0;
-    rttPill.textContent = "ACK: --";
-    rttPill.style.color = "";
-    rttPill.classList.remove("ok");
-    floatRtt.textContent = "--ms";
-    floatRtt.classList.remove("ok");
-    return;
+function renderWriteStatus() {
+  const result = lastWrite
+    ? `寫入${lastWrite.ok ? "完成" : "失敗"} ${toHex(lastWrite.val)} · ${lastWrite.ms}ms`
+    : "寫入：--";
+  const history = writeFailures ? ` · 失敗 ${writeFailures} 次` : "";
+  for (const pill of writePills) {
+    pill.textContent = result + history;
+    pill.style.color = lastWrite?.ok === false ? "#f87171" : writeFailures ? "#facc15" : "";
+    pill.classList.toggle("ok", Boolean(lastWrite?.ok && !writeFailures && lastWrite.ms < 60));
   }
-  if (!ok) {
-    dropCount++;
-    lastFailByte = val;
-    rttPill.textContent = `ACK: ✗ ${toHex(val)} 沒收到 (漏:${dropCount})`;
-    rttPill.style.color = "#f87171";
-    rttPill.classList.remove("ok");
-    floatRtt.textContent = `✗${toHex(val)}`;
-    floatRtt.classList.remove("ok");
-    return;
-  }
-  lastAckedRtt = ms;
-  const shownByte = val !== 0 ? val : (lastAckedCmd ?? 0);
-  const failSuffix = dropCount > 0 ? ` | 曾漏:${toHex(lastFailByte)}×${dropCount}` : "";
-  rttPill.textContent = `已收: ${toHex(shownByte)} ✓ ${ms}ms${failSuffix}`;
-  rttPill.style.color = dropCount > 0 ? "#facc15" : "";
-  rttPill.classList.toggle("ok", dropCount === 0 && ms < 60);
-  floatRtt.textContent = `${toHex(shownByte)} ${ms}ms`;
-  floatRtt.classList.toggle("ok", dropCount === 0 && ms < 60);
 }
 
-rttPill.title = "點擊清除漏包紀錄";
-rttPill.style.cursor = "pointer";
-rttPill.onclick = () => {
-  dropCount = 0;
-  lastFailByte = null;
-  if (lastAckedCmd !== null) updateRttUI(lastAckedCmd, lastAckedRtt, true);
-};
-
-let txMethod = null;
-let lastWriteAt = 0;
-
-async function writeBleByte(char, buf) {
-  const withTimeout = (p, ms = 800) => {
-    let tid;
-    return Promise.race([
-      Promise.resolve(p),
-      new Promise((_, rej) => { tid = setTimeout(() => rej(new Error("BLE write timeout")), ms); }),
-    ]).finally(() => clearTimeout(tid));
+for (const pill of writePills) {
+  pill.title = "網頁寫入用時。點擊清除寫入失敗紀錄";
+  pill.style.cursor = "pointer";
+  pill.onclick = () => {
+    writeFailures = 0;
+    renderWriteStatus();
   };
-  const order = uiSettings.fastWrite
-    ? ["writeValueWithoutResponse", "writeValueWithResponse", "writeValue"]
-    : ["writeValueWithResponse", "writeValue", "writeValueWithoutResponse"];
-  const candidates = order.filter((k) => typeof char[k] === "function");
-  if (txMethod && candidates.includes(txMethod)) {
-    try {
-      await withTimeout(char[txMethod](buf));
-      return;
-    } catch {
-      txMethod = null;
-    }
-  }
-  let lastErr;
-  for (const method of candidates) {
-    try {
-      await withTimeout(char[method](buf));
-      txMethod = method;
-      return;
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error("No BLE write method");
 }
 
-async function pumpTx() {
-  if (!txChar || inFlight) return;
-  const fromQueue = cmdQueue.length > 0;
-  const val = fromQueue ? cmdQueue.shift() : desiredByte;
-  if (!fromQueue && !forceNextTx && val === ackedByte) return;
-  inFlight = true;
-  const isHeartbeatOnly = !fromQueue && val === ackedByte;
-  forceNextTx = false;
+const WRITE_TIMEOUT_MS = 800;
+const NO_RESPONSE_GAP_MS = 18;
+
+function nextByte(link) {
+  return link.stopPending ? 0 : link.desiredByte;
+}
+
+async function writeBleByte(link, val, pulse) {
+  const buf = new Uint8Array([val]);
+  const attempted = new Set();
+  let lastErr;
+  for (;;) {
+    if (connection !== link || nextByte(link) !== val) return false;
+    const fastWrite = uiSettings.fastWrite;
+    const order = fastWrite
+      ? ["writeValueWithoutResponse", "writeValueWithResponse", "writeValue"]
+      : ["writeValueWithResponse", "writeValue", "writeValueWithoutResponse"];
+    if (link.txMethod && link.fastWrite === fastWrite) order.unshift(link.txMethod);
+    const method = (pulse ? ["writeValueWithResponse"] : order)
+      .find((name) => !attempted.has(name) && typeof link.char[name] === "function");
+    if (!method) throw lastErr || new Error("No BLE write method");
+
+    const now = performance.now();
+    if (pulse && (pulse !== brake || now >= pulse.until)) return false;
+    if (method !== "writeValueWithResponse") {
+      const wait = (link.lastUnconfirmedWriteAt ?? -Infinity) + NO_RESPONSE_GAP_MS - now;
+      if (wait > 0) {
+        await new Promise((resolve) => setTimeout(resolve, Math.ceil(wait)));
+        continue;
+      }
+      link.lastUnconfirmedWriteAt = now;
+    }
+
+    attempted.add(method);
+    let timeout;
+    try {
+      await Promise.race([
+        link.char[method](buf),
+        new Promise((_, reject) => {
+          const ms = pulse ? Math.ceil(pulse.until - now) : WRITE_TIMEOUT_MS;
+          timeout = setTimeout(() => reject(new Error("BLE write timeout")), ms);
+        }),
+      ]);
+      link.txMethod = method;
+      link.fastWrite = fastWrite;
+      return true;
+    } catch (err) {
+      if (pulse) throw err;
+      lastErr = err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+async function pumpTx(link) {
+  if (connection !== link || !link.char || link.inFlight) return;
+  const stopping = link.stopPending;
+  const pulse = stopping ? null : brake;
+  if (pulse && performance.now() >= pulse.until) {
+    clearBrake();
+    sendControls();
+    return;
+  }
+  if (pulse?.sent) return;
+  const val = nextByte(link);
+  if (!stopping && !link.inputPending && val === link.ackedByte && !link.forceNextTx) return;
+  link.inFlight = true;
+  link.inputPending = false;
+  link.forceNextTx = false;
+  if (pulse) pulse.sent = true;
   const t0 = performance.now();
   try {
-    const buf = new Uint8Array([val]);
-    await writeBleByte(txChar, buf);
-    lastWriteAt = performance.now();
-    ackedByte = val;
-    if (!isHeartbeatOnly || lastAckedCmd === null) {
-      if (val !== 0 || fromQueue) lastAckedCmd = val;
-      updateRttUI(val, Math.round(lastWriteAt - t0), true);
-    }
-  } catch {
-    ackedByte = -1;
-    updateRttUI(val, 0, false);
-  } finally {
-    inFlight = false;
-    if (txChar && (cmdQueue.length > 0 || forceNextTx || desiredByte !== ackedByte)) {
-      if (ackedByte === -1) {
-        setTimeout(pumpTx, 25);
-      } else if (txMethod === "writeValueWithoutResponse") {
-        // 無確認寫入強制留 >=18ms 間隔，避免 CoreBluetooth / 9600bps UART 壅塞
-        const waitMs = Math.max(0, 18 - (performance.now() - lastWriteAt));
-        if (waitMs > 2) setTimeout(pumpTx, waitMs);
-        else pumpTx();
-      } else {
-        pumpTx();
+    const written = await writeBleByte(link, val, pulse);
+    if (connection !== link) return;
+    link.ackedByte = written ? val : -1;
+    if (written) {
+      link.writeMs = performance.now() - t0;
+      lastWrite = { val, ms: Math.round(link.writeMs), ok: true };
+      renderWriteStatus();
+      if (stopping) {
+        link.stopPending = false;
+        if (link.closing) {
+          cleanup(link);
+          return;
+        }
       }
     }
-  }
-}
-
-function sendByte(val, _fast = false, isStateChange = false) {
-  const b = val & 0xff;
-  desiredByte = b;
-  if (isStateChange) {
-    if (cmdQueue[cmdQueue.length - 1] !== b && cmdQueue.length < 6) {
-      cmdQueue.push(b);
+  } catch {
+    if (connection !== link) return;
+    link.ackedByte = -1;
+    writeFailures++;
+    lastWrite = { val, ms: Math.round(performance.now() - t0), ok: false };
+    renderWriteStatus();
+    if (pulse && pulse === brake) {
+      clearBrake();
+      sendControls();
     }
-    if (confirmTimer) clearTimeout(confirmTimer);
-    confirmTimer = setTimeout(() => {
-      forceNextTx = true;
-      pumpTx();
-    }, 45);
+  } finally {
+    link.inFlight = false;
   }
-  pumpTx();
+  if (!link.stopPending && !link.inputPending && !link.forceNextTx && link.desiredByte === link.ackedByte) return;
+  if (link.ackedByte === -1 && nextByte(link) === val) setTimeout(() => pumpTx(link), 25);
+  else pumpTx(link);
 }
 
-function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
+function sendControls() {
+  const { combined } = computeMasks();
+  document.getElementById("txHex").textContent = "目標：0x" + combined.toString(16).padStart(2, "0").toUpperCase();
+  const link = connection;
+  if (!link?.char) return;
+  // 每個位元組都是完整馬達狀態。慢線只補送仍然有效的輸出。
+  link.desiredByte = link.closing ? 0 : combined;
+  link.inputPending = true;
+  clearTimeout(link.confirmTimer);
+  link.confirmTimer = setTimeout(() => {
+    link.forceNextTx = true;
+    pumpTx(link);
+  }, 45);
+  pumpTx(link);
+}
+
+function canBrake(link, driveBits, duration) {
+  if (!driveBits || !duration || !link || link.inFlight || link.stopPending || link.closing) return false;
+  if (link.fastWrite !== uiSettings.fastWrite || link.txMethod !== "writeValueWithResponse") return false;
+  const driveMask = keyMap.m1p | keyMap.m1n | keyMap.m2p | keyMap.m2n;
+  return link.writeMs <= duration / 2 && link.ackedByte >= 0 && (link.ackedByte & driveMask) === driveBits;
+}
+
+function bindHoldButton(el, id, getBits, targetMap, allowNudge = false, beforeDown) {
   let nudgeTimer = null;
   let minHoldTimer = null;
   let stepOffTimer = null;
   let stepNextTimer = null;
-  let holding = false;
+  const heldPointers = new Set();
   let downAt = 0;
 
   const clearTimers = () => {
@@ -723,12 +730,13 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     if (stepNextTimer) { clearTimeout(stepNextTimer); stepNextTimer = null; }
   };
 
-  if (targetMap === activeDrive) {
-    driveHoldCancelers.add(() => {
-      holding = false;
-      clearTimers();
-    });
-  }
+  const cancel = () => {
+    heldPointers.clear();
+    clearTimers();
+    targetMap.delete(id);
+    el.classList.remove("active");
+  };
+  holdCancelers.set(id, { cancel, targetMap });
 
   const doRelease = () => {
     clearTimers();
@@ -737,24 +745,15 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     targetMap.delete(id);
     el.classList.remove("active");
     const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
-    if (targetMap === activeDrive && activeDrive.size === 0 && bMs > 0) {
-      const rev = invertDriveBits(prevBits);
-      if (rev) {
+    const link = connection;
+    if (targetMap === activeDrive && activeDrive.size === 0 && canBrake(link, prevBits, bMs)) {
+      brake = { bits: invertDriveBits(prevBits), until: performance.now() + bMs };
+      brakeTimer = setTimeout(() => {
         clearBrake();
-        brakeMask = rev;
-        updateTxUI();
-        sendByte(computeMasks().combined, true, true);
-        brakeTimer = setTimeout(() => {
-          brakeTimer = null;
-          brakeMask = 0;
-          updateTxUI();
-          sendByte(computeMasks().combined, true, true);
-        }, bMs);
-        return;
-      }
+        sendControls();
+      }, bMs);
     }
-    updateTxUI();
-    sendByte(computeMasks().combined, true, true);
+    sendControls();
   };
 
   const startStep = () => {
@@ -764,13 +763,12 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     targetMap.set(id, getBits());
     el.classList.add("active");
     if (navigator.vibrate) navigator.vibrate(10);
-    updateTxUI();
-    sendByte(computeMasks().combined, true, true);
+    sendControls();
     const sMs = Math.max(20, Math.min(300, Number(uiSettings.stepMs) || 70));
     stepOffTimer = setTimeout(() => {
       stepOffTimer = null;
       doRelease();
-      if (holding && allowNudge && stepMode) {
+      if (heldPointers.size && allowNudge && stepMode) {
         const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
         const pMs = Math.max(40, Math.min(500, Number(uiSettings.stepPauseMs) || 110));
         stepNextTimer = setTimeout(startStep, bMs + pMs);
@@ -780,11 +778,14 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
 
   const down = (e) => {
     e.preventDefault();
-    clearTimers();
-    holding = true;
+    if (connection?.closing || settingsDialog.hidden === false || heldPointers.has(e.pointerId)) return;
+    heldPointers.add(e.pointerId);
     if (e.pointerId !== undefined) {
       try { el.setPointerCapture(e.pointerId); } catch {}
     }
+    if (heldPointers.size > 1) return;
+    beforeDown?.();
+    clearTimers();
     if (allowNudge && stepMode) {
       startStep();
       return;
@@ -794,8 +795,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     targetMap.set(id, getBits());
     el.classList.add("active");
     if (navigator.vibrate) navigator.vibrate(12);
-    updateTxUI();
-    sendByte(computeMasks().combined, true, true);
+    sendControls();
     if (allowNudge && nudgeMode) {
       nudgeTimer = setTimeout(doRelease, uiSettings.nudgeMs);
     }
@@ -803,12 +803,10 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
 
   const up = (e) => {
     e.preventDefault();
-    holding = false;
+    if (!heldPointers.delete(e.pointerId) || heldPointers.size) return;
     if (stepNextTimer) { clearTimeout(stepNextTimer); stepNextTimer = null; }
-    if (allowNudge && stepMode) {
-      // 步進模式若正在跑這一步，讓這一步跑完 sMs 即自動停住（不觸發下一步）
-      return;
-    }
+    // 微動與步進已排定這一步的停止時間。
+    if (nudgeTimer !== null || stepOffTimer !== null) return;
     if (!targetMap.has(id)) return;
     if (minHoldTimer) return;
     const minMs = Number(uiSettings.minHoldMs) || 0;
@@ -821,9 +819,17 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     }
   };
 
+  const abort = (e) => {
+    if (!heldPointers.delete(e.pointerId) || heldPointers.size) return;
+    cancel();
+    if (targetMap === activeDrive) clearBrake();
+    sendControls();
+  };
+
   el.addEventListener("pointerdown", down);
   el.addEventListener("pointerup", up);
-  el.addEventListener("pointercancel", up);
+  el.addEventListener("pointercancel", abort);
+  el.addEventListener("lostpointercapture", abort);
 }
 
 function escapeHtml(s) {
@@ -839,6 +845,7 @@ function clearM3Timers() {
 }
 
 function clearM3Direction(id) {
+  holdCancelers.get(id)?.cancel();
   if (m3Timers.has(id)) {
     clearTimeout(m3Timers.get(id));
     m3Timers.delete(id);
@@ -851,11 +858,15 @@ function clearM3Direction(id) {
 function bindM3Button(el, id, oppId, getBits, cfg) {
   const modeType = cfg.mode || "hold";
   if (modeType === "hold") {
-    bindHoldButton(el, id, getBits, activeAux, false);
+    const beforeDown = ["toggle", "pulse"].includes(uiSettings[oppId].mode)
+      ? () => clearM3Direction(oppId)
+      : undefined;
+    bindHoldButton(el, id, getBits, activeAux, false, beforeDown);
     return;
   }
   el.addEventListener("pointerdown", (e) => {
     e.preventDefault();
+    if (connection?.closing || settingsDialog.hidden === false) return;
     if (modeType === "toggle") {
       if (activeAux.has(id)) {
         clearM3Direction(id);
@@ -865,8 +876,7 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
         el.classList.add("active");
       }
       if (navigator.vibrate) navigator.vibrate(12);
-      updateTxUI();
-      sendByte(computeMasks().combined, true, true);
+      sendControls();
       return;
     }
     if (modeType === "pulse") {
@@ -875,15 +885,13 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
       activeAux.set(id, getBits());
       el.classList.add("active");
       if (navigator.vibrate) navigator.vibrate(12);
-      updateTxUI();
-      sendByte(computeMasks().combined, true, true);
+      sendControls();
       const ms = Math.max(20, Math.min(5000, Number(cfg.pulseMs) || 250));
       m3Timers.set(id, setTimeout(() => {
         m3Timers.delete(id);
         activeAux.delete(id);
         el.classList.remove("active");
-        updateTxUI();
-        sendByte(computeMasks().combined, true, true);
+        sendControls();
       }, ms));
     }
   });
@@ -911,14 +919,9 @@ function makePadBtn(label, sub, id, getBits, targetMap, allowNudge = false, extr
 }
 
 function renderStage() {
-  clearM3Timers();
-  clearAllDriveHolds();
-  driveHoldCancelers.clear();
-  clearBrake();
+  emergencyStop();
+  holdCancelers.clear();
   m3Buttons.clear();
-  activeDrive.clear();
-  activeAux.clear();
-  updateTxUI();
   const stage = document.getElementById("stage");
   stage.innerHTML = "";
 
@@ -962,17 +965,22 @@ function renderStage() {
   const btnStep = document.createElement("button");
   btnStep.className = "seg-btn" + (stepMode ? " step-on" : "");
   btnStep.textContent = `步進 ${uiSettings.stepMs ?? DEFAULT_SETTINGS.stepMs}ms`;
+  const changeDriveMode = () => {
+    cancelHolds(activeDrive);
+    clearBrake();
+    sendControls();
+    btnNudge.classList.toggle("nudge-on", nudgeMode);
+    btnStep.classList.toggle("step-on", stepMode);
+  };
   btnNudge.onclick = () => {
     nudgeMode = !nudgeMode;
     if (nudgeMode) stepMode = false;
-    btnNudge.classList.toggle("nudge-on", nudgeMode);
-    btnStep.classList.toggle("step-on", stepMode);
+    changeDriveMode();
   };
   btnStep.onclick = () => {
     stepMode = !stepMode;
     if (stepMode) nudgeMode = false;
-    btnStep.classList.toggle("step-on", stepMode);
-    btnNudge.classList.toggle("nudge-on", nudgeMode);
+    changeDriveMode();
   };
   speedBar.appendChild(btnNudge);
   speedBar.appendChild(btnStep);
@@ -997,6 +1005,9 @@ function renderStage() {
         e.preventDefault();
         emergencyStop();
       });
+      b.addEventListener("click", (e) => {
+        if (e.detail === 0) emergencyStop();
+      });
       dpadGrid.appendChild(b);
       return;
     }
@@ -1009,7 +1020,7 @@ function renderStage() {
   const right = document.createElement("div");
   right.className = "pad-box";
   right.innerHTML = `<div class="panel-bar"><span class="panel-title">機構馬達（恆定 100% 扭力）</span></div>`;
-  const auxLayout = uiSettings.auxLayout || (uiSettings.m3Only ? "m3" : "m3m4");
+  const auxLayout = uiSettings.auxLayout;
   const auxGrid = document.createElement("div");
   auxGrid.className = "pad-grid auxpad" + (auxLayout === "m3" ? " m3-only" : auxLayout === "m3p" ? " m3-plus-only" : "");
   auxGrid.appendChild(makeM3Btn("m3p", "m3n", () => keyMap.m3p, uiSettings.m3p, "M3 正轉 (A+)"));
@@ -1042,13 +1053,14 @@ function setBleDot(state) {
 
 function emergencyStop() {
   clearM3Timers();
-  clearAllDriveHolds();
+  cancelHolds();
   clearBrake();
   activeDrive.clear();
   activeAux.clear();
   document.querySelectorAll(".pad-btn.active").forEach((el) => el.classList.remove("active"));
-  updateTxUI();
-  if (txChar) sendByte(0, true, true);
+  // 新按鍵也要等停止指令完成後才可以送出。
+  if (connection) connection.stopPending = true;
+  sendControls();
 }
 
 window.addEventListener("blur", emergencyStop);
@@ -1056,25 +1068,23 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) emergencyStop();
 });
 
-function cleanup() {
-  if (timerId) { clearInterval(timerId); timerId = null; }
-  if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
-  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-  clearM3Timers();
-  clearAllDriveHolds();
-  clearBrake();
-  txChar = null;
-  txMethod = null;
-  cmdQueue.length = 0;
-  desiredByte = 0;
-  ackedByte = -1;
-  forceNextTx = false;
-  inFlight = false;
-  activeDrive.clear();
-  activeAux.clear();
-  updateTxUI();
-  updateRttUI(null);
+function cleanup(link) {
+  if (connection !== link) return;
+  connection = null;
+  clearInterval(link.timer);
+  clearTimeout(link.confirmTimer);
+  clearTimeout(link.closeTimer);
+  if (link.wakeLock) link.wakeLock.release().catch(() => {});
+  if (link.device) {
+    link.device.removeEventListener("gattserverdisconnected", link.onDisconnect);
+    if (link.device.gatt.connected) link.device.gatt.disconnect();
+  }
+  emergencyStop();
+  lastWrite = null;
+  writeFailures = 0;
+  renderWriteStatus();
   statusEl.textContent = "未連線";
+  statusEl.title = "";
   statusEl.classList.remove("ok");
   setBleDot("idle");
   btnConn.disabled = false;
@@ -1082,63 +1092,89 @@ function cleanup() {
 }
 
 btnConn.onclick = async () => {
+  if (connection) return;
   if (!navigator.bluetooth) {
     statusEl.textContent = isIOS ? "需用 Bluefy 開啟" : "瀏覽器不支援 BLE";
     return;
   }
+  const link = { char: null, desiredByte: 0, ackedByte: -1, stopPending: true };
+  connection = link;
+  btnConn.disabled = true;
+  statusEl.title = "";
+  let phase = "choose";
   try {
     const reqOpts = uiSettings.ptOnly
       ? { filters: [{ namePrefix: "PT" }], optionalServices: [SVC_UUID] }
       : { acceptAllDevices: true, optionalServices: [SVC_UUID] };
-    device = await navigator.bluetooth.requestDevice(reqOpts);
-    device.addEventListener("gattserverdisconnected", cleanup);
+    const device = await navigator.bluetooth.requestDevice(reqOpts);
+    phase = "connect";
+    link.device = device;
+    link.onDisconnect = () => {
+      if (!device.gatt.connected) cleanup(link);
+    };
+    device.addEventListener("gattserverdisconnected", link.onDisconnect);
     statusEl.textContent = "連線中...";
     setBleDot("busy");
     const server = await device.gatt.connect();
+    if (connection !== link) return;
+    phase = "service";
     const svc = await server.getPrimaryService(SVC_UUID);
-    txChar = await svc.getCharacteristic(CHR_UUID);
-    txMethod = null;
+    if (connection !== link) return;
+    phase = "characteristic";
+    const char = await svc.getCharacteristic(CHR_UUID);
+    if (connection !== link) return;
+    phase = "setup";
     await Promise.race([
-      txChar.startNotifications().catch(() => {}),
+      char.startNotifications().catch(() => {}),
       new Promise((r) => setTimeout(r, 800)),
     ]);
-
-    if (navigator.wakeLock) {
-      wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
+    if (connection !== link) return;
+    if (!device.gatt.connected) {
+      cleanup(link);
+      return;
     }
 
+    link.char = char;
     statusEl.textContent = device.name || "已連線";
     statusEl.classList.add("ok");
     setBleDot("ok");
-    btnConn.disabled = true;
     btnDisc.disabled = false;
-    tickPhase = 0;
-    desiredByte = 0;
-    ackedByte = -1;
+    let tickPhase = 0;
     let hbCount = 0;
-    timerId = setInterval(() => {
+    link.timer = setInterval(() => {
+      if (connection !== link || link.closing) return;
       const { drive, aux, combined } = computeMasks();
-      if (drive === 0 || driveFast || brakeMask !== 0 || nudgeMode || stepMode) {
+      if (drive === 0 || driveFast || brake || nudgeMode || stepMode) {
         if (drive === 0) tickPhase = 0;
-        desiredByte = combined;
+        link.desiredByte = combined;
         hbCount = (hbCount + 1) % 10;
-        if (hbCount === 1) forceNextTx = true; // 100ms 強制心跳
-        pumpTx();
+        if (hbCount === 1) link.forceNextTx = true; // 100ms 強制心跳
       } else {
         // 慢速 40% @ 10Hz (40ms ON / 60ms OFF)：僅一般連續按住模式生效；微動與步進維持 100% 全扭力破靜摩擦
-        desiredByte = (tickPhase < 4 ? drive : 0) | aux;
-        pumpTx();
+        link.desiredByte = (tickPhase < 4 ? drive : 0) | aux;
         tickPhase = (tickPhase + 1) % 10;
       }
+      pumpTx(link);
     }, 10);
+    emergencyStop();
+    if (navigator.wakeLock) {
+      const lock = await navigator.wakeLock.request("screen").catch(() => null);
+      if (connection === link) link.wakeLock = lock;
+      else if (lock) lock.release().catch(() => {});
+    }
   } catch (err) {
-    cleanup();
+    if (connection !== link) return;
+    cleanup(link);
     const detail = [err?.name, err?.message].filter(Boolean).join(": ");
     statusEl.title = detail;
     if (/denied|permission/i.test(detail)) {
       statusEl.textContent = "藍牙權限未開";
-    } else if (/cancel|NotFoundError/i.test(detail)) {
+    } else if (phase === "choose" && /cancel|NotFoundError/i.test(detail)) {
       statusEl.textContent = "未選裝置 / 取消";
+    } else if (phase === "service" && err?.name === "NotFoundError") {
+      statusEl.textContent = "裝置缺少控制服務";
+    } else if (phase === "characteristic" && err?.name === "NotFoundError") {
+      statusEl.textContent = "裝置缺少控制特徵";
     } else {
       statusEl.textContent = detail ? `失敗: ${detail.slice(0, 32)}` : "連線失敗";
     }
@@ -1146,8 +1182,15 @@ btnConn.onclick = async () => {
 };
 
 btnDisc.onclick = () => {
-  if (device && device.gatt.connected) device.gatt.disconnect();
-  cleanup();
+  const link = connection;
+  if (!link?.char || link.closing) return;
+  link.closing = true;
+  btnDisc.disabled = true;
+  statusEl.textContent = "停止後斷線中…";
+  setBleDot("busy");
+  // 最多等待一筆在途寫入及一筆停止寫入。
+  link.closeTimer = setTimeout(() => cleanup(link), WRITE_TIMEOUT_MS * 2);
+  emergencyStop();
 };
 
 // PWA / 工具列顯示切換
@@ -1280,11 +1323,17 @@ function applyBgArt() {
 }
 applyBgArt();
 
+function setSettingsOpen(open) {
+  document.getElementById("stage").inert = open;
+  settingsDialog.hidden = !open;
+}
+
 function openSettings() {
+  emergencyStop();
   chkPtOnly.checked = uiSettings.ptOnly;
   chkFastWrite.checked = Boolean(uiSettings.fastWrite);
   selBgArt.value = uiSettings.bgArt || DEFAULT_SETTINGS.bgArt;
-  selAuxLayout.value = uiSettings.auxLayout || (uiSettings.m3Only ? "m3" : "m3m4");
+  selAuxLayout.value = uiSettings.auxLayout;
   numNudgeMs.value = uiSettings.nudgeMs;
   numStepMs.value = uiSettings.stepMs ?? DEFAULT_SETTINGS.stepMs;
   numStepPauseMs.value = uiSettings.stepPauseMs ?? DEFAULT_SETTINGS.stepPauseMs;
@@ -1314,14 +1363,14 @@ function openSettings() {
     `;
   }).join("");
   bindMotorPairRows();
-  settingsDialog.hidden = false;
+  setSettingsOpen(true);
 }
 
 document.getElementById("btnSettings").onclick = openSettings;
 document.getElementById("btnFloatSettings").onclick = openSettings;
-document.getElementById("btnCancelSettings").onclick = () => { settingsDialog.hidden = true; };
+document.getElementById("btnCancelSettings").onclick = () => setSettingsOpen(false);
 settingsDialog.addEventListener("click", (e) => {
-  if (e.target === settingsDialog) settingsDialog.hidden = true;
+  if (e.target === settingsDialog) setSettingsOpen(false);
 });
 
 document.getElementById("btnResetSettings").onclick = () => {
@@ -1334,7 +1383,7 @@ document.getElementById("btnResetSettings").onclick = () => {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(keyMap));
   localStorage.setItem("ptbc_a01_ui_v1", JSON.stringify(uiSettings));
   applyBgArt();
-  settingsDialog.hidden = true;
+  setSettingsOpen(false);
   renderStage();
 };
 
@@ -1374,7 +1423,7 @@ document.getElementById("btnSaveSettings").onclick = () => {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(keyMap));
   localStorage.setItem("ptbc_a01_ui_v1", JSON.stringify(uiSettings));
   applyBgArt();
-  settingsDialog.hidden = true;
+  setSettingsOpen(false);
   renderStage();
 };
 
