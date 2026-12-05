@@ -285,6 +285,7 @@
     <span class="pill" id="txHex">目標：0x00</span>
     <button class="pill" id="rttPill" type="button">寫入：--</button>
     <div class="spacer"></div>
+    <button type="button" class="btn-sm primary" data-update-controller hidden>有新版・重新開啟</button>
     <button class="btn-sm" id="btnMode">模式: 車體+機構</button>
     <button class="btn-sm" id="btnSettings">設定</button>
     <button class="btn-sm" id="btnFull">全螢幕</button>
@@ -300,6 +301,7 @@
     </svg>
     <span class="ble-dot" id="floatBleDot" title="BLE 狀態"></span>
     <button class="pill" id="floatRtt" type="button" style="padding:2px 6px; font-size:11px;">寫入：--</button>
+    <button type="button" class="float-btn" data-update-controller hidden>有新版・重新開啟</button>
     <button class="float-btn" id="btnFloatMenu" title="展開工具列">☰ 選單</button>
     <button class="float-btn" id="btnFloatSettings" title="設定">⚙</button>
   </div>
@@ -413,6 +415,12 @@
 </div>
 
 <script>
+function controllerMarkup(doc) {
+  // 擷取初始化前的介面，忽略 HTML 解析器在腳本後補上的空白。
+  return doc.documentElement.outerHTML.replace(/\s*<\/body>\s*<\/html>$/, "</body></html>");
+}
+const loadedControllerMarkup = "serviceWorker" in navigator ? controllerMarkup(document) : "";
+
 const SVC_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb";
 const CHR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb";
 const STORAGE_KEY = "ptbc_a01_keymap_v1";
@@ -1089,10 +1097,11 @@ function cleanup(link) {
   setBleDot("idle");
   btnConn.disabled = false;
   btnDisc.disabled = true;
+  onControllerConnectionChange();
 }
 
 btnConn.onclick = async () => {
-  if (connection) return;
+  if (connection || reloadingController) return;
   if (!navigator.bluetooth) {
     statusEl.textContent = isIOS ? "需用 Bluefy 開啟" : "瀏覽器不支援 BLE";
     return;
@@ -1100,6 +1109,7 @@ btnConn.onclick = async () => {
   const link = { char: null, desiredByte: 0, ackedByte: -1, stopPending: true };
   connection = link;
   btnConn.disabled = true;
+  onControllerConnectionChange();
   statusEl.title = "";
   let phase = "choose";
   try {
@@ -1428,8 +1438,59 @@ document.getElementById("btnSaveSettings").onclick = () => {
 };
 
 renderStage();
+
+const updateButtons = document.querySelectorAll("[data-update-controller]");
+let updateAvailable = false;
+let checkingControllerUpdate = false;
+let reloadingController = false;
+
+function syncUpdateNotice() {
+  updateButtons.forEach((button) => { button.hidden = !updateAvailable || Boolean(connection); });
+}
+
+async function checkControllerUpdate() {
+  if (!loadedControllerMarkup || checkingControllerUpdate || reloadingController || connection || document.hidden) return;
+  checkingControllerUpdate = true;
+  try {
+    const response = await fetch("./index.html", { cache: "no-cache", redirect: "error" });
+    if (!response.ok || !response.headers.get("Content-Type")?.startsWith("text/html")) return;
+    const html = await response.text();
+    if (!html.includes('id="btnConn"') || !html.trimEnd().endsWith("</html>")) return;
+    const candidate = new DOMParser().parseFromString(html, "text/html");
+    updateAvailable = controllerMarkup(candidate) !== loadedControllerMarkup;
+    syncUpdateNotice();
+  } catch {
+    // 網絡暫時斷開時，下次回到頁面或恢復連線便會再查。
+  } finally {
+    checkingControllerUpdate = false;
+  }
+}
+
+function onControllerConnectionChange() {
+  syncUpdateNotice();
+  if (!connection) checkControllerUpdate();
+}
+
 if ("serviceWorker" in navigator) {
+  updateButtons.forEach((button) => {
+    button.onclick = () => {
+      if (!updateAvailable || connection || reloadingController) return;
+      reloadingController = true;
+      btnConn.disabled = true;
+      updateButtons.forEach((updateButton) => {
+        updateButton.disabled = true;
+        updateButton.textContent = "正在重新開啟…";
+      });
+      location.reload();
+    };
+  });
+  navigator.serviceWorker.addEventListener("controllerchange", checkControllerUpdate);
+  document.addEventListener("visibilitychange", checkControllerUpdate);
+  window.addEventListener("focus", checkControllerUpdate);
+  window.addEventListener("online", checkControllerUpdate);
+  setInterval(checkControllerUpdate, 60_000);
   navigator.serviceWorker.register("./sw.js").catch(() => {});
+  checkControllerUpdate();
 }
 </script>
 </body>
