@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "ptbc-a01-";
-const CACHE = `${CACHE_PREFIX}v26`;
+const CACHE = `${CACHE_PREFIX}v27`;
 const SCOPE = new URL(self.registration.scope);
 const APP_PAGE = new URL("index.html", SCOPE).href;
 const PAGE_TYPES = ["text/html"];

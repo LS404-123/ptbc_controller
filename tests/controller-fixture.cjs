@@ -31,7 +31,7 @@ function mockClock() {
       const next = [...timers].sort((a, b) => a[1].due - b[1].due)[0];
       if (!next || next[1].due > end) break;
       const [id, task] = next;
-      now = task.due;
+      now = Math.max(now, task.due);
       if (task.repeat) task.due += task.delay;
       else timers.delete(id);
       task.callback();
@@ -48,6 +48,7 @@ function mockClock() {
 
   return {
     advance, until,
+    stall: (ms) => { now += ms; },
     get now() { return now; },
     globals: {
       performance: { now: () => now },
