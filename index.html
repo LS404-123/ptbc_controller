@@ -709,7 +709,8 @@ function updateRttUI(val, ms = 0, ok = true) {
   lastAckedRtt = ms;
   const shownByte = val !== 0 ? val : (lastAckedCmd ?? 0);
   const failSuffix = dropCount > 0 ? ` | 曾漏:${toHex(lastFailByte)}×${dropCount}` : "";
-  rttPill.textContent = `已收: ${toHex(shownByte)} ✓ ${ms}ms${failSuffix}`;
+  const writeStatus = txMethod === "writeValueWithoutResponse" ? "已寫入" : "已收";
+  rttPill.textContent = `${writeStatus}: ${toHex(shownByte)} ✓ ${ms}ms${failSuffix}`;
   rttPill.style.color = dropCount > 0 ? "#facc15" : "";
   rttPill.classList.toggle("ok", dropCount === 0 && ms < 60);
   floatRtt.textContent = `${toHex(shownByte)} ${ms}ms`;
@@ -725,9 +726,10 @@ rttPill.onclick = () => {
 };
 
 let txMethod = null;
+let txFastWrite = null;
 let lastWriteAt = 0;
 
-async function writeBleByte(char, buf) {
+async function writeBleByte(char, buf, startNudge) {
   const withTimeout = (p, ms = 800) => {
     let tid;
     return Promise.race([
@@ -735,28 +737,31 @@ async function writeBleByte(char, buf) {
       new Promise((_, rej) => { tid = setTimeout(() => rej(new Error("BLE write timeout")), ms); }),
     ]).finally(() => clearTimeout(tid));
   };
-  const order = uiSettings.fastWrite
+  const fastWrite = Boolean(uiSettings.fastWrite ||
+    ((nudgeMode || startNudge) && char.properties?.writeWithoutResponse === true));
+  if (fastWrite !== txFastWrite) {
+    txMethod = null;
+    txFastWrite = fastWrite;
+  }
+  const order = fastWrite
     ? ["writeValueWithoutResponse", "writeValueWithResponse", "writeValue"]
     : ["writeValueWithResponse", "writeValue", "writeValueWithoutResponse"];
   const candidates = order.filter((k) => typeof char[k] === "function");
-  if (txMethod && candidates.includes(txMethod)) {
-    try {
-      const sentAt = performance.now();
-      await withTimeout(char[txMethod](buf));
-      return sentAt;
-    } catch {
-      txMethod = null;
-    }
-  }
+  if (candidates.includes(txMethod)) candidates.unshift(txMethod);
   let lastErr;
   for (const method of candidates) {
+    const sentAt = performance.now();
+    if (startNudge && !startNudge(sentAt)) {
+      if (lastErr) throw lastErr;
+      return null;
+    }
     try {
-      const sentAt = performance.now();
       await withTimeout(char[method](buf));
       txMethod = method;
       return sentAt;
     } catch (err) {
       lastErr = err;
+      txMethod = null;
     }
   }
   throw lastErr || new Error("No BLE write method");
@@ -775,7 +780,8 @@ async function pumpTx() {
   const session = signalSession;
   try {
     const buf = new Uint8Array([val]);
-    const sentAt = await writeBleByte(txChar, buf);
+    const sentAt = await writeBleByte(txChar, buf, queued?.startNudge);
+    if (sentAt === null) return;
     if (session === signalSession) recordSignalWrite(val, sentAt, queued?.pressedAt);
     lastWriteAt = performance.now();
     ackedByte = val;
@@ -803,15 +809,16 @@ async function pumpTx() {
   }
 }
 
-function sendByte(val, _fast = false, isStateChange = false, pressedAt = null) {
+function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, startNudge = null) {
+  if (startNudge && (!txChar || cmdQueue.length >= 6)) return false;
   const b = val & 0xff;
   desiredByte = b;
   if (isStateChange) {
     const pending = cmdQueue[cmdQueue.length - 1];
-    if (pending?.val === b) {
+    if (pending?.val === b && !startNudge) {
       if (pressedAt !== null) pending.pressedAt = pressedAt;
     } else if (cmdQueue.length < 6) {
-      cmdQueue.push({ val: b, pressedAt });
+      cmdQueue.push({ val: b, pressedAt, startNudge });
     }
     if (confirmTimer) clearTimeout(confirmTimer);
     confirmTimer = setTimeout(() => {
@@ -820,6 +827,7 @@ function sendByte(val, _fast = false, isStateChange = false, pressedAt = null) {
     }, 45);
   }
   pumpTx();
+  return true;
 }
 
 function getPressTime(event) {
@@ -830,6 +838,7 @@ function getPressTime(event) {
 
 function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   let nudgeTimer = null;
+  let nudgeStart = null;
   let minHoldTimer = null;
   let stepOffTimer = null;
   let stepNextTimer = null;
@@ -837,6 +846,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   let downAt = 0;
 
   const clearTimers = () => {
+    nudgeStart = null;
     if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
     if (minHoldTimer) { clearTimeout(minHoldTimer); minHoldTimer = null; }
     if (stepOffTimer) { clearTimeout(stepOffTimer); stepOffTimer = null; }
@@ -850,14 +860,16 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     });
   }
 
-  const doRelease = () => {
+  const doRelease = (skipBrake = false) => {
+    // 停輪已在等上一筆藍牙寫入時，避免在延誤後又送一段反向指令。
+    const canBrake = !skipBrake && (!nudgeStart || (nudgeTimer !== null && !inFlight));
     clearTimers();
     if (!targetMap.has(id)) return;
     const prevBits = targetMap.get(id) || 0;
     targetMap.delete(id);
     el.classList.remove("active");
     const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
-    if (targetMap === activeDrive && activeDrive.size === 0 && bMs > 0) {
+    if (canBrake && targetMap === activeDrive && activeDrive.size === 0 && bMs > 0) {
       const rev = invertDriveBits(prevBits);
       if (rev) {
         clearBrake();
@@ -916,15 +928,31 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     el.classList.add("active");
     if (navigator.vibrate) navigator.vibrate(12);
     updateTxUI();
-    sendByte(computeMasks().combined, true, true, pressedAt);
     if (allowNudge && nudgeMode) {
-      nudgeTimer = setTimeout(doRelease, uiSettings.nudgeMs);
+      const duration = Math.max(20, Math.min(300, Number(uiSettings.nudgeMs) || DEFAULT_SETTINGS.nudgeMs));
+      let endsAt = null;
+      const start = (sentAt) => {
+        if (nudgeStart !== start || (endsAt !== null && sentAt >= endsAt)) return false;
+        if (endsAt === null) {
+          endsAt = sentAt + duration;
+          nudgeTimer = setTimeout(doRelease, duration);
+        }
+        return true;
+      };
+      nudgeStart = start;
+      if (!sendByte(computeMasks().combined, true, true, pressedAt, start)) doRelease(true);
+      return;
     }
+    sendByte(computeMasks().combined, true, true, pressedAt);
   };
 
   const up = (e) => {
     e.preventDefault();
     holding = false;
+    if (nudgeStart) {
+      if (e.type === "pointercancel") doRelease(true);
+      return;
+    }
     if (stepNextTimer) { clearTimeout(stepNextTimer); stepNextTimer = null; }
     if (allowNudge && stepMode) {
       // 步進模式若正在跑這一步，讓這一步跑完 sMs 即自動停住（不觸發下一步）

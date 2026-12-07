@@ -1,4 +1,4 @@
-const CACHE = "ptbc-a01-v28";
+const CACHE = "ptbc-a01-v29";
 const ASSETS = [
   "./",
   "./index.html",

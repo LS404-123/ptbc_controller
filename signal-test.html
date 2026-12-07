@@ -37,6 +37,7 @@
       Object.defineProperty(navigator, "wakeLock", { value: null });
 
       const characteristic = {
+        properties: { writeWithoutResponse: true },
         startNotifications: async () => {},
         writeValueWithResponse: async () => {},
         writeValueWithoutResponse: async () => {},
