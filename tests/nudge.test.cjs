@@ -8,7 +8,7 @@ const html = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const version = html.match(/id="controllerVersion">([^<]+)</)[1];
 
-function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 } = {}) {
+function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0, userAgent = "測試瀏覽器" } = {}) {
   let now = 0;
   let nextTimer = 0;
   const timers = new Map();
@@ -40,7 +40,10 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 }
     style: { setProperty(name, value) { this[name] = value; } }, dataset: {}, listeners: {},
     classList: { add() {}, remove() {}, toggle() {} },
     appendChild() {}, querySelectorAll() { return []; }, focus() {}, select() {},
-    addEventListener(name, callback) { this.listeners[name] = callback; },
+    addEventListener(name, callback, options) {
+      this.listeners[name] = callback;
+      if (name === "touchstart") this.touchStartPassive = options?.passive;
+    },
   });
   const elements = new Map();
   const getElementById = (id) => {
@@ -70,7 +73,7 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 }
       getElementById, body: element(), documentElement: element(), createElement: element,
       querySelectorAll: () => [], addEventListener() {},
     },
-    navigator: { userAgent: "測試瀏覽器", bluetooth: { requestDevice: async () => device } },
+    navigator: { userAgent, bluetooth: { requestDevice: async () => device } },
     window: { navigator: {}, matchMedia: () => ({ matches: false }), addEventListener() {} },
     localStorage: { getItem: () => null },
     performance: { now: () => now, timeOrigin: 0 },
@@ -81,15 +84,60 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 }
   run(script);
   run("txChar = char; uiSettings.nudgeMs = 20; bindHoldButton(button, 'forward', () => 5, activeDrive, true)");
   return {
-    advance, run, writes,
+    advance, run, writes, touchStartPassive: button.touchStartPassive,
     stall(ms) { now += ms; },
     notify(value) {
       char.value = value;
       char.listeners.characteristicvaluechanged({ target: char });
     },
-    pointer(type) { button.listeners[type]({ type, timeStamp: now, preventDefault() {} }); },
+    pointer(type, pointerType = "mouse") {
+      button.listeners[type]({ type, pointerType, timeStamp: now, preventDefault() {} });
+    },
+    touchStart(cancelable = true) {
+      const event = new Event("touchstart", { cancelable });
+      button.listeners.touchstart?.(event);
+      return event.defaultPrevented;
+    },
   };
 }
+
+test("Android 微動處理可取消觸控，短按只送一次方向", async () => {
+  const app = controller({ userAgent: "Mozilla/5.0 (Linux; Android 10) Chrome/158.0.0.0 Mobile" });
+  assert.equal(app.touchStartPassive, false);
+  assert.equal(app.touchStart(), false);
+  app.run("nudgeMode = true; uiSettings.brakeMs = 0");
+  assert.equal(app.touchStart(false), false);
+  assert.equal(app.touchStart(), true);
+  assert.match(app.run("bleReport()"), /Android forward touchstart，允許取消=true，已取消預設手勢=true/);
+  assert.deepEqual(app.writes, []);
+  app.pointer("pointerdown", "touch");
+  await app.advance(5);
+  app.pointer("pointerup", "touch");
+  await app.advance(220);
+  assert.deepEqual(app.writes, [[0, 5, "fast"], [20, 0, "fast"], [65, 0, "fast"]]);
+});
+
+test("Android 觸控步進維持按住連發，iPad 觸控和滑鼠沿用原有步進", async () => {
+  const cases = [
+    { userAgent: "Mozilla/5.0 (Linux; Android 10) SamsungBrowser/29.0", pointerType: "touch", preventTouch: true },
+    { userAgent: "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)", pointerType: "touch", preventTouch: false },
+    { userAgent: "Mozilla/5.0 (Linux; Android 10) Chrome/158.0.0.0 Mobile", pointerType: "mouse" },
+  ];
+  for (const { userAgent, pointerType, preventTouch } of cases) {
+    const app = controller({ userAgent });
+    app.run("stepMode = true; uiSettings.brakeMs = 0; uiSettings.stepPauseMs = 110");
+    app.pointer("pointerdown", pointerType);
+    if (pointerType === "touch") assert.equal(app.touchStart(), preventTouch);
+    assert.deepEqual(app.writes, [[0, 5, "fast"]]);
+    await app.advance(190);
+    app.pointer("pointerup", pointerType);
+    await app.advance(220);
+    assert.deepEqual(app.writes, [
+      [0, 5, "fast"], [70, 0, "fast"], [115, 0, "fast"],
+      [180, 5, "fast"], [250, 0, "fast"], [295, 0, "fast"],
+    ]);
+  }
+});
 
 test("固定時間尺可比對步進目標，超出圖表仍顯示實際時間", () => {
   const app = controller();

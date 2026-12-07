@@ -402,7 +402,7 @@
   <div class="settings-overlay" id="settingsDialog" hidden>
     <div class="settings-panel">
       <div class="settings-header">
-        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.04</small></strong>
+        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.05</small></strong>
         <div style="display:flex; gap:6px; align-items:center;">
           <button type="button" class="btn-sm" id="btnResetSettings">恢復預設</button>
           <button type="button" class="btn-sm" id="btnCancelSettings">取消</button>
@@ -1174,6 +1174,14 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   el.addEventListener("pointerdown", down);
   el.addEventListener("pointerup", up);
   el.addEventListener("pointercancel", up);
+  if (allowNudge && /Android/i.test(navigator.userAgent)) {
+    // 明確接手首個觸控，避免 Chromium 等待手勢時暫緩計時器。方向指令仍由 pointerdown 送出。
+    el.addEventListener("touchstart", (e) => {
+      if (!nudgeMode && !stepMode) return;
+      if (e.cancelable) e.preventDefault();
+      logBle(`Android ${id} touchstart，允許取消=${e.cancelable}，已取消預設手勢=${e.defaultPrevented}`);
+    }, { passive: false });
+  }
 }
 
 function escapeHtml(s) {
