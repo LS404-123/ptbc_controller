@@ -125,15 +125,33 @@
     .signal-panel strong { font-size: 13px; }
     .signal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .signal-header .btn-sm { padding: 2px 8px; font-size: 12px; }
-    .signal-panel table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+    .signal-panel table { width: 100%; table-layout: fixed; border-collapse: collapse; white-space: nowrap; }
+    .signal-panel col:nth-child(1) { width: 5.5ch; }
+    .signal-panel col:nth-child(2) { width: 13ch; }
+    .signal-panel col:nth-child(3) { width: 10ch; }
+    .signal-panel col:nth-child(4) { width: 15ch; }
     .signal-panel th, .signal-panel td { padding: 2px 8px 2px 0; text-align: left; }
     .signal-panel thead { color: var(--muted); }
     .signal-panel td { border-top: 1px solid #302044; }
     .signal-panel td:last-child, .signal-panel th:last-child { padding-right: 0; }
     .signal-panel p { margin: 3px 0; color: var(--muted); }
-    .signal-track { width: 100%; }
+    .signal-track, .signal-bounds { position: relative; }
     .signal-track div { height: 8px; background: #302044; }
     .signal-track span { display: block; height: 100%; background: var(--accent-glow); }
+    .signal-track .over-scale { border-right: 3px double #171026; }
+    .signal-bounds { display: flex; justify-content: space-between; font-size: 10px; }
+    #signalTarget:not(:empty) {
+      display: block; position: relative; width: max-content; left: var(--target-x);
+      transform: translateX(calc(0% - var(--target-x))); color: #fde68a;
+    }
+    #signalChart[data-target] :is(.signal-track, .signal-bounds)::after {
+      content: ""; position: absolute; pointer-events: none; top: -1px; bottom: -1px;
+      left: clamp(0px, calc(var(--target-x) - 1.5px), calc(100% - 3px));
+      width: 3px; background: #fde68a; box-shadow: -1px 0 #171026, 1px 0 #171026;
+    }
+    .signal-bounds span { position: relative; z-index: 1; background: #171026; }
+    .signal-duration { white-space: normal; }
+    .signal-duration small { display: block; color: var(--muted); }
 
     /* 主操控區 */
     .stage { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-height: 0; touch-action: none; }
@@ -366,10 +384,14 @@
     </div>
     <p id="signalEmpty" role="status">連線並送出指令後，就會顯示訊號。</p>
     <table id="signalChart" aria-describedby="signalNote" hidden>
+      <colgroup><col /><col /><col /><col /><col /></colgroup>
       <thead>
         <tr>
           <th scope="col">指令</th><th scope="col">送出時間</th><th scope="col">按鍵至送出</th>
-          <th scope="col">持續時間</th><th scope="col" id="signalScale"></th>
+          <th scope="col">持續時間</th><th scope="col" aria-label="持續時間圖">
+            <span id="signalTarget"></span>
+            <span class="signal-bounds"><span>0</span><span id="signalScale"></span></span>
+          </th>
         </tr>
       </thead>
       <tbody id="signalRows"></tbody>
@@ -380,7 +402,7 @@
   <div class="settings-overlay" id="settingsDialog" hidden>
     <div class="settings-panel">
       <div class="settings-header">
-        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.03</small></strong>
+        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.04</small></strong>
         <div style="display:flex; gap:6px; align-items:center;">
           <button type="button" class="btn-sm" id="btnResetSettings">恢復預設</button>
           <button type="button" class="btn-sm" id="btnCancelSettings">取消</button>
@@ -658,6 +680,7 @@ const errorText = (err) => [err?.name, err?.message ?? String(err)].filter(Boole
 
 function logBle(message, at = performance.now(), idle = false) {
   const line = `+${msText(at)}  ${message}`;
+  window.ptbcLocalLog?.(line);
   // 閒置心跳只留最近幾筆，待機後仍可找回剛才的操作。
   if (idle) {
     idleBleLog.push(line);
@@ -675,7 +698,7 @@ function bleReport() {
     `PTBC ${document.getElementById("controllerVersion").textContent} 藍牙診斷 | ${source}`,
     `頁面起點 ${new Date(pageEpoch).toISOString()} | 瀏覽器 ${navigator.userAgent}`,
     `最近連線能力 ${lastBleCapabilities || "尚未取得"}`,
-    "時間從頁面起點計算。寫入由瀏覽器量度，裝置通知列出實收資料的首 24 bytes。",
+    `時間從頁面起點計算。寫入由瀏覽器量度，裝置通知列出${window.ptbcLocalLog ? "完整實收資料" : "實收資料的首 24 bytes"}。`,
     "最多保留 400 行操作紀錄及最近幾筆閒置通訊。",
     ...bleLog, ...idleBleLog,
   ].join("\n");
@@ -705,6 +728,9 @@ const signalPanel = document.getElementById("signalPanel");
 const signalChart = document.getElementById("signalChart");
 const signalRows = document.getElementById("signalRows");
 const signalScale = document.getElementById("signalScale");
+const signalTarget = document.getElementById("signalTarget");
+const SIGNAL_SCALE_MS = 300;
+signalScale.textContent = `${SIGNAL_SCALE_MS} ms`;
 const signalEmpty = document.getElementById("signalEmpty");
 const signalNote = document.getElementById("signalNote");
 let signalSession = 0;
@@ -712,20 +738,25 @@ let signalRefresh = null;
 let lastSignalByte = null;
 let signalClearedAt = -1;
 
-function recordSignalWrite(val, sentAt, pressedAt = null, nudge = null) {
+function recordSignalWrite(val, sentAt, pressedAt = null, pulse = null) {
   const changed = val !== lastSignalByte;
   lastSignalByte = val;
   if (sentAt < signalClearedAt || (!changed && pressedAt === null)) return;
   const current = signalRuns[0];
   if (current?.end === null) {
     current.end = sentAt;
-    if (current.nudge && changed) {
+    if (current.pulse && changed) {
       const interval = sentAt - current.start;
-      logBle(`微動 ${current.nudge.id} 圖表 ${toHex(current.val)} → ${toHex(val)}，設定 ${current.nudge.duration} ms，寫入間隔 ${msText(interval)}，超出 ${msText(Math.max(0, interval - current.nudge.duration))}`);
+      logBle(`${current.pulse.label} 圖表 ${toHex(current.val)} → ${toHex(val)}，設定 ${current.pulse.duration} ms，寫入間隔 ${msText(interval)}，超出 ${msText(Math.max(0, interval - current.pulse.duration))}`);
     }
   }
-  signalRuns.unshift({ val, start: sentAt, end: null, pressedAt, nudge });
+  signalRuns.unshift({ val, start: sentAt, end: null, pressedAt, pulse });
   if (signalRuns.length > 5) signalRuns.pop();
+}
+
+function drivePulseDuration(isStep) {
+  const key = isStep ? "stepMs" : "nudgeMs";
+  return Math.max(20, Math.min(300, Number(uiSettings[key]) || DEFAULT_SETTINGS[key]));
 }
 
 function renderSignalChart() {
@@ -734,19 +765,28 @@ function renderSignalChart() {
   if (!signalRuns.length) return;
 
   const now = performance.now();
-  const rows = signalRuns.map((run) => ({ ...run, ms: Math.round((run.end ?? now) - run.start) }));
-  const active = rows.filter(({ val }) => val !== 0);
-  const scale = Math.ceil(Math.max(100, ...active.map(({ ms }) => ms)) / 100) * 100;
-  signalScale.textContent = active.length ? `0–${scale} ms` : "";
-  signalRows.innerHTML = rows.map(({ val, start, end, ms, disconnected, pressedAt }) => {
+  const target = stepMode || nudgeMode ? drivePulseDuration(stepMode)
+    : signalRuns.find(run => run.pulse)?.pulse.duration;
+  if (target != null) {
+    signalChart.dataset.target = String(target);
+    signalChart.style.setProperty("--target-x", `${target / SIGNAL_SCALE_MS * 100}%`);
+    signalTarget.textContent = `${stepMode || nudgeMode ? "預期" : "上次預期"} ${target} ms`;
+  } else {
+    delete signalChart.dataset.target;
+    signalTarget.textContent = "";
+  }
+  signalRows.innerHTML = signalRuns.map(({ val, start, end, disconnected, pressedAt, pulse }) => {
+    const ms = (end ?? now) - start;
     const date = new Date(pageEpoch + start);
     const clock = `${date.toTimeString().slice(0, 8)}.${String(date.getMilliseconds()).padStart(3, "0")}`;
     const delay = pressedAt === null ? "—" : `${(start - pressedAt).toFixed(1)} ms`;
     const status = end === null ? " · 持續中" : disconnected ? " · 斷線" : "";
-    const duration = val === 0 ? "—" : `${ms} ms${status}`;
-    const bar = val === 0 ? "" : `<div aria-hidden="true"><span style="width:${ms / scale * 100}%"></span></div>`;
+    const duration = val === 0 ? "—" : `${msText(ms)}${status}`;
+    const originalTarget = pulse && pulse.duration !== target ? `<small>預期 ${pulse.duration} ms</small>` : "";
+    const width = Math.min(100, ms / SIGNAL_SCALE_MS * 100);
+    const bar = val === 0 ? "" : `<div aria-hidden="true"><span class="${ms > SIGNAL_SCALE_MS ? "over-scale" : ""}" style="width:${width}%"></span></div>`;
     return `<tr>
-      <td><code>${toHex(val)}</code></td><td>${clock}</td><td>${delay}</td><td>${duration}</td>
+      <td><code>${toHex(val)}</code></td><td>${clock}</td><td>${delay}</td><td class="signal-duration">${duration}${originalTarget}</td>
       <td class="signal-track">${bar}</td>
     </tr>`;
   }).join("");
@@ -754,6 +794,7 @@ function renderSignalChart() {
 
 document.getElementById("btnClearSignal").onclick = () => {
   signalClearedAt = performance.now();
+  window.ptbcLocalLog?.(`+${msText(signalClearedAt)}  已清除畫面紀錄`);
   bleLog.length = idleBleLog.length = 0;
   bleLogText.value = "";
   bleLogText.hidden = true;
@@ -837,10 +878,10 @@ let controlTicks = 0;
 async function writeBleByte(char, buf, queued, source) {
   const session = signalSession;
   const idle = source === "心跳" && buf[0] === 0;
-  const startNudge = queued?.nudge?.start;
+  const pulse = queued?.pulse;
   const brakeDue = brakeMask && (buf[0] & brakeMask) ? driveDeadlines.get("brake") : undefined;
   const fastWrite = Boolean(uiSettings.fastWrite ||
-    ((nudgeMode || startNudge) && char.properties?.writeWithoutResponse === true));
+    ((nudgeMode || stepMode || pulse) && char.properties?.writeWithoutResponse === true));
   if (fastWrite !== txFastWrite) {
     txMethod = null;
     txFastWrite = fastWrite;
@@ -852,8 +893,8 @@ async function writeBleByte(char, buf, queued, source) {
   let lastErr;
   for (const method of candidates) {
     const sentAt = performance.now();
-    if (startNudge && !startNudge(sentAt)) {
-      logBle(`跳過已到期或取消的微動 ${toHex(buf[0])}`, sentAt);
+    if (pulse && !pulse.start(sentAt)) {
+      logBle(`跳過已到期或取消的${pulse.label} ${toHex(buf[0])}`, sentAt);
       if (lastErr) throw lastErr;
       return null;
     }
@@ -871,7 +912,7 @@ async function writeBleByte(char, buf, queued, source) {
     try {
       const calledAt = performance.now();
       const pending = char[method](buf);
-      if (startNudge) {
+      if (pulse) {
         const returnedAt = performance.now();
         logBle(`${label} 已從藍牙方法返回，呼叫本身耗時 ${msText(returnedAt - calledAt)}`, returnedAt);
       }
@@ -911,7 +952,7 @@ async function pumpTx() {
   const val = queued?.val ?? desiredByte;
   if (!fromQueue && val === ackedByte) {
     if (!repeatReason) return;
-    // 短微動和煞車不用重送同一指令；長脈衝仍要定期保活。
+    // 短步進、微動和煞車不用重送同一指令；長脈衝仍要定期保活。
     if (driveDeadlines.size) {
       const now = performance.now();
       if (now - lastWriteAt < HEARTBEAT_MS || now >= Math.min(...driveDeadlines.values())) return;
@@ -927,8 +968,8 @@ async function pumpTx() {
     const buf = new Uint8Array([val]);
     const sentAt = await writeBleByte(txChar, buf, queued, source);
     if (sentAt === null || session !== signalSession) return;
-    if (queued?.nudge) queued.nudge.written = true;
-    recordSignalWrite(val, sentAt, queued?.pressedAt, queued?.nudge);
+    if (queued?.pulse) queued.pulse.written = true;
+    recordSignalWrite(val, sentAt, queued?.pressedAt, queued?.pulse);
     lastWriteAt = performance.now();
     ackedByte = val;
     if (!isHeartbeatOnly || lastAckedCmd === null) {
@@ -957,21 +998,21 @@ async function pumpTx() {
   }
 }
 
-function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, nudge = null) {
-  if (nudge && (!txChar || cmdQueue.length >= 6)) {
-    logBle(`微動 ${nudge.id} 未排入，${txChar ? "佇列已滿" : "藍牙未連線"}`);
+function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, pulse = null) {
+  if (pulse && (!txChar || cmdQueue.length >= 6)) {
+    logBle(`${pulse.label} 未排入，${txChar ? "佇列已滿" : "藍牙未連線"}`);
     return false;
   }
   const b = val & 0xff;
   desiredByte = b;
   if (isStateChange) {
     const pending = cmdQueue[cmdQueue.length - 1];
-    if (pending?.val === b && !nudge) {
+    if (pending?.val === b && !pulse) {
       if (pressedAt !== null) pending.pressedAt = pressedAt;
       logBle(`合併佇列內的同值指令 ${toHex(b)}`);
     } else if (cmdQueue.length < 6) {
       const queuedAt = performance.now();
-      cmdQueue.push({ val: b, pressedAt, nudge, queuedAt });
+      cmdQueue.push({ val: b, pressedAt, pulse, queuedAt });
       const press = pressedAt === null ? "" : `，按下於 +${msText(pressedAt)}`;
       logBle(`排入 ${toHex(b)}，待寫 ${cmdQueue.length} 筆，寫入中=${inFlight}${press}`, queuedAt);
     } else {
@@ -994,20 +1035,18 @@ function getPressTime(event) {
 }
 
 function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
-  let nudgeTimer = null;
-  let nudge = null;
+  let pulseTimer = null;
+  let activePulse = null;
   let minHoldTimer = null;
-  let stepOffTimer = null;
   let stepNextTimer = null;
   let holding = false;
   let downAt = 0;
 
   const clearTimers = () => {
-    if (nudge) driveDeadlines.delete(nudge);
-    nudge = null;
-    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
+    if (activePulse) driveDeadlines.delete(activePulse);
+    activePulse = null;
+    if (pulseTimer) { clearTimeout(pulseTimer); pulseTimer = null; }
     if (minHoldTimer) { clearTimeout(minHoldTimer); minHoldTimer = null; }
-    if (stepOffTimer) { clearTimeout(stepOffTimer); stepOffTimer = null; }
     if (stepNextTimer) { clearTimeout(stepNextTimer); stepNextTimer = null; }
   };
 
@@ -1019,20 +1058,21 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   }
 
   const doRelease = (skipBrake = false) => {
-    const nudgeDue = driveDeadlines.get(nudge);
-    const canBrake = !skipBrake && (!nudge || (nudge.written && !inFlight && !cmdQueue.length));
+    const pulse = activePulse;
+    const pulseDue = driveDeadlines.get(pulse);
+    const canBrake = !skipBrake && (!pulse || (pulse.written && !inFlight && !cmdQueue.length));
     clearTimers();
     if (!targetMap.has(id)) return;
     const prevBits = targetMap.get(id) || 0;
     targetMap.delete(id);
     el.classList.remove("active");
     const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
-    // 微動和反向煞車共用同一條時間線，晚執行的回呼不能重開一段煞車。
-    const due = (nudgeDue ?? performance.now()) + bMs;
+    // 煞車跟隨原定的結束時間，晚執行的回呼不能重開一段煞車。
+    const due = (pulseDue ?? performance.now()) + bMs;
     if (canBrake && targetMap === activeDrive && activeDrive.size === 0 && bMs > 0) {
       const rev = invertDriveBits(prevBits);
       if (performance.now() >= due) {
-        logBle(`微動 ${id} 煞車時段已過，直接停輪`);
+        logBle(`${pulse?.label ?? id} 煞車時段已過，直接停輪`);
       } else if (rev) {
         clearBrake();
         brakeMask = rev;
@@ -1053,25 +1093,47 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     sendByte(computeMasks().combined, true, true);
   };
 
-  const startStep = (pressedAt = null) => {
+  const startDrive = (pressedAt = null) => {
     clearTimers();
-    clearBrake();
+    if (targetMap === activeDrive) clearBrake();
     downAt = performance.now();
     targetMap.set(id, getBits());
     el.classList.add("active");
-    if (navigator.vibrate) navigator.vibrate(10);
+    const isStep = allowNudge && stepMode;
+    if (navigator.vibrate) navigator.vibrate(isStep ? 10 : 12);
     updateTxUI();
+    if (allowNudge && (nudgeMode || isStep)) {
+      const duration = drivePulseDuration(isStep);
+      const label = `${isStep ? "步進" : "微動"} ${id}`;
+      if (!isStep) logBle(`${label} 按下，設定 ${duration} ms，反向煞車 ${uiSettings.brakeMs} ms，低延遲設定=${uiSettings.fastWrite}`, pressedAt);
+      const pulse = {
+        label, duration, written: false,
+        start(sentAt) {
+          if (activePulse !== pulse) return false;
+          const deadline = driveDeadlines.get(pulse);
+          if (deadline !== undefined) return sentAt < deadline;
+          const due = sentAt + duration;
+          const ticksAtStart = controlTicks;
+          driveDeadlines.set(pulse, due);
+          pulseTimer = setTimeout(() => {
+            const now = performance.now();
+            logBle(`${label} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}，期間 10 ms 控制迴圈執行 ${controlTicks - ticksAtStart} 次`, now);
+            doRelease();
+            if (isStep && holding && stepMode) {
+              const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
+              const pMs = Math.max(40, Math.min(500, Number(uiSettings.stepPauseMs) || DEFAULT_SETTINGS.stepPauseMs));
+              stepNextTimer = setTimeout(() => { if (holding && stepMode) startDrive(); }, bMs + pMs);
+            }
+          }, duration);
+          logBle(`${label} 開始計時，預定結束 +${msText(due)}`, sentAt);
+          return true;
+        },
+      };
+      activePulse = pulse;
+      if (!sendByte(computeMasks().combined, true, true, pressedAt, pulse)) doRelease(true);
+      return;
+    }
     sendByte(computeMasks().combined, true, true, pressedAt);
-    const sMs = Math.max(20, Math.min(300, Number(uiSettings.stepMs) || 70));
-    stepOffTimer = setTimeout(() => {
-      stepOffTimer = null;
-      doRelease();
-      if (holding && allowNudge && stepMode) {
-        const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
-        const pMs = Math.max(40, Math.min(500, Number(uiSettings.stepPauseMs) || 110));
-        stepNextTimer = setTimeout(startStep, bMs + pMs);
-      }
-    }, sMs);
   };
 
   const down = (e) => {
@@ -1081,62 +1143,22 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
       const modeText = stepMode ? `步進 ${uiSettings.stepMs} ms` : `按住，點放保底 ${uiSettings.minHoldMs} ms`;
       logBle(`${id} 按下，${modeText}，反向煞車 ${uiSettings.brakeMs} ms`, pressedAt);
     }
-    clearTimers();
     holding = true;
     if (e.pointerId !== undefined) {
       try { el.setPointerCapture(e.pointerId); } catch {}
     }
-    if (allowNudge && stepMode) {
-      startStep(pressedAt);
-      return;
-    }
-    if (targetMap === activeDrive) clearBrake();
-    downAt = performance.now();
-    targetMap.set(id, getBits());
-    el.classList.add("active");
-    if (navigator.vibrate) navigator.vibrate(12);
-    updateTxUI();
-    if (allowNudge && nudgeMode) {
-      const duration = Math.max(20, Math.min(300, Number(uiSettings.nudgeMs) || DEFAULT_SETTINGS.nudgeMs));
-      logBle(`微動 ${id} 按下，設定 ${duration} ms，反向煞車 ${uiSettings.brakeMs} ms，低延遲設定=${uiSettings.fastWrite}`, pressedAt);
-      const pulse = {
-        id, duration, written: false,
-        start(sentAt) {
-          if (nudge !== pulse) return false;
-          const deadline = driveDeadlines.get(pulse);
-          if (deadline !== undefined) return sentAt < deadline;
-          const due = sentAt + duration;
-          const ticksAtStart = controlTicks;
-          driveDeadlines.set(pulse, due);
-          nudgeTimer = setTimeout(() => {
-            const now = performance.now();
-            logBle(`微動 ${id} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}，期間 10 ms 控制迴圈執行 ${controlTicks - ticksAtStart} 次`, now);
-            doRelease();
-          }, duration);
-          logBle(`微動 ${id} 開始計時，預定結束 +${msText(due)}`, sentAt);
-          return true;
-        },
-      };
-      nudge = pulse;
-      if (!sendByte(computeMasks().combined, true, true, pressedAt, pulse)) doRelease(true);
-      return;
-    }
-    sendByte(computeMasks().combined, true, true, pressedAt);
+    startDrive(pressedAt);
   };
 
   const up = (e) => {
     e.preventDefault();
     holding = false;
-    if (nudge) {
-      logBle(`微動 ${id} ${e.type === "pointercancel" ? "觸控取消" : "放開按鍵"}`, getPressTime(e));
+    if (activePulse) {
+      logBle(`${activePulse.label} ${e.type === "pointercancel" ? "觸控取消" : "放開按鍵"}`, getPressTime(e));
       if (e.type === "pointercancel") doRelease(true);
       return;
     }
     if (stepNextTimer) { clearTimeout(stepNextTimer); stepNextTimer = null; }
-    if (allowNudge && stepMode) {
-      // 步進模式若正在跑這一步，讓這一步跑完 sMs 即自動停住（不觸發下一步）
-      return;
-    }
     if (!targetMap.has(id)) return;
     if (minHoldTimer) return;
     const minMs = Number(uiSettings.minHoldMs) || 0;
@@ -1390,8 +1412,9 @@ function onBleNotification(event) {
   const value = event.target.value;
   if (event.target !== txChar || !value) return;
   const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  const hex = Array.from(bytes.subarray(0, 24), toHex).join(" ");
-  const line = `裝置通知（${bytes.length} B）${hex}${bytes.length > 24 ? " …" : ""}`;
+  const shown = window.ptbcLocalLog ? bytes : bytes.subarray(0, 24);
+  const hex = Array.from(shown, toHex).join(" ");
+  const line = `裝置通知（${bytes.length} B）${hex}${bytes.length > shown.length ? " …" : ""}`;
   const idle = !activeDrive.size && !activeAux.size && !cmdQueue.length;
   logBle(line, performance.now(), idle && line === lastIdleNotification);
   lastIdleNotification = idle ? line : null;
@@ -1744,7 +1767,7 @@ document.getElementById("btnSaveSettings").onclick = () => {
 };
 
 renderStage();
-if ("serviceWorker" in navigator) {
+if ("serviceWorker" in navigator && !window.ptbcLocalLog) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 </script>

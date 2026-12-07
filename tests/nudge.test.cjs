@@ -37,7 +37,7 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 }
   };
 
   const element = () => ({
-    style: {}, dataset: {}, listeners: {},
+    style: { setProperty(name, value) { this[name] = value; } }, dataset: {}, listeners: {},
     classList: { add() {}, remove() {}, toggle() {} },
     appendChild() {}, querySelectorAll() { return []; }, focus() {}, select() {},
     addEventListener(name, callback) { this.listeners[name] = callback; },
@@ -91,6 +91,29 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 }
   };
 }
 
+test("固定時間尺可比對步進目標，超出圖表仍顯示實際時間", () => {
+  const app = controller();
+  app.run(`
+    stepMode = true;
+    recordSignalWrite(5, 0, 0, { label: "步進 forward", duration: 70 });
+    recordSignalWrite(10, 70);
+    recordSignalWrite(0, 480.5);
+    renderSignalChart();
+  `);
+  const rows = app.run("signalRows.innerHTML");
+  const targetX = app.run("signalChart.style['--target-x']");
+  assert.equal(app.run("signalTarget.textContent"), "預期 70 ms");
+  assert.equal(app.run("signalScale.textContent"), "300 ms");
+  assert.equal(parseFloat(targetX), 70 / 300 * 100);
+  assert.ok(rows.includes(`width:${targetX}`));
+  assert.match(rows, /410\.5 ms/);
+  assert.match(rows, /class="over-scale" style="width:100%"/);
+  assert.match(rows, /0x00<\/code>[\s\S]*?class="signal-duration">—<\/td>\s*<td class="signal-track"><\/td>/);
+  app.run("stepMode = false; nudgeMode = true; renderSignalChart()");
+  assert.equal(app.run("signalTarget.textContent"), "預期 20 ms");
+  assert.match(app.run("signalRows.innerHTML"), /<small>預期 70 ms<\/small>/);
+});
+
 test("微動優先用無回覆寫入，短撳仍在 20 ms 發出煞車", async () => {
   const app = controller({ confirmed: (byte) => byte === 5 ? 240 : 0 });
   await app.run("pumpTx()");
@@ -113,6 +136,61 @@ test("微動等候在途寫入，從方向指令送出開始計時", async () =>
   app.pointer("pointerup");
   await app.advance(110);
   assert.deepEqual(app.writes, [[0, 0, "confirmed"], [100, 5, "fast"], [120, 10, "fast"]]);
+});
+
+test("步進等候停止心跳寫入後才倒數 70 ms，期間不重送方向指令", async () => {
+  let directions = 0;
+  const app = controller({
+    supportsFast: false,
+    confirmed: (byte) => {
+      if (byte === 0) return 90;
+      if (byte === 5) return ++directions === 1 ? 35 : 200;
+      return 0;
+    },
+  });
+  await app.run("btnConn.onclick()");
+  app.run("stepMode = true; uiSettings.stepMs = 70; uiSettings.brakeMs = 15");
+  await app.advance(10);
+  app.pointer("pointerdown");
+  await app.advance(5);
+  app.pointer("pointerup");
+  await app.advance(240);
+  assert.deepEqual(app.writes, [
+    [10, 0, "confirmed"], [100, 5, "confirmed"], [170, 10, "confirmed"], [185, 0, "confirmed"],
+  ]);
+  assert.equal(directions, 1);
+});
+
+test("步進按住會再行一步，在停頓時放開便不再起步", async () => {
+  const app = controller();
+  app.run("stepMode = true; uiSettings.stepMs = 70; uiSettings.brakeMs = 15; uiSettings.stepPauseMs = 110");
+  app.pointer("pointerdown");
+  await app.advance(290);
+  app.pointer("pointerup");
+  await app.advance(230);
+  assert.deepEqual(app.writes.filter(([, byte]) => byte !== 0), [
+    [0, 5, "fast"], [70, 10, "fast"], [195, 5, "fast"], [265, 10, "fast"],
+  ]);
+});
+
+test("步進在方向寫入前取消觸控，不會送出舊方向", async () => {
+  const app = controller({ confirmed: () => 100 });
+  app.run("pumpTx(); stepMode = true");
+  await app.advance(5);
+  app.pointer("pointerdown");
+  app.pointer("pointercancel");
+  await app.advance(240);
+  assert.ok(app.writes.every(([, byte]) => byte === 0));
+});
+
+test("步進超過原定煞車時段後才可寫入，直接送出停止", async () => {
+  const app = controller({ supportsFast: false, confirmed: (byte) => byte === 5 ? 140 : 0 });
+  app.run("stepMode = true; uiSettings.stepMs = 70; uiSettings.brakeMs = 15");
+  app.pointer("pointerdown");
+  await app.advance(5);
+  app.pointer("pointerup");
+  await app.advance(140);
+  assert.deepEqual(app.writes, [[0, 5, "confirmed"], [140, 0, "confirmed"]]);
 });
 
 test("裝置只可確認寫入時，停輪延誤後直接停止", async () => {
@@ -289,6 +367,20 @@ test("剪貼簿不可用時顯示同一份可手動複製的快照", async () =>
   assert.equal(app.run("bleLogText.value"), expected);
   await app.advance(1000);
   assert.equal(app.run("bleLogText.value"), expected);
+});
+
+test("本機接收器保留閒置心跳和完整通知，網頁版沿用原有摘要", async () => {
+  const packet = new DataView(Uint8Array.from({ length: 32 }, (_, i) => i).buffer);
+  const app = controller();
+  app.run("const captured = []; window.ptbcLocalLog = line => captured.push(line)");
+  await app.run("btnConn.onclick()");
+  await app.advance(1600);
+  app.notify(packet);
+  assert.ok(app.run("captured.filter(line => line.includes('（心跳）')).length") > 12);
+  assert.match(app.run("captured.at(-1)"), /裝置通知（32 B）.*0x1E 0x1F$/);
+  app.run("delete window.ptbcLocalLog");
+  app.notify(packet);
+  assert.match(app.run("bleReport()"), /0x16 0x17 …$/);
 });
 
 test("舊連線晚完成的寫入不會解鎖新連線正在等候的寫入", async () => {

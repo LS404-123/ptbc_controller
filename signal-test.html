@@ -22,7 +22,7 @@
 <body>
   <header>
     <h1>藍牙訊號測試</h1>
-    <p>模擬裝置 · 按住「前進」再放開，查看訊號圖。</p>
+    <p>模擬裝置 · 預載 70 ms 步進樣本（40、70、120 ms）。可再按方向鍵測試。</p>
   </header>
   <p id="status" role="status">正在載入控制器…</p>
   <iframe id="controller" title="模擬藍牙控制器" sandbox="allow-scripts" allow="bluetooth 'none'; screen-wake-lock 'none'" allowfullscreen hidden></iframe>
@@ -56,7 +56,21 @@
       };
       Object.defineProperty(navigator, "bluetooth", { value: { requestDevice: async () => device } });
 
-      document.addEventListener("DOMContentLoaded", () => {
+      document.addEventListener("DOMContentLoaded", async () => {
+        stepMode = true;
+        uiSettings.stepMs = 70;
+        renderStage();
+        const samples = [[0x05, "fwd", 40], [0x01, "fr", 70], [0x04, "fl", 120]];
+        const totalMs = samples.reduce((sum, [, , duration]) => sum + duration, 0);
+        const inputDelay = 8;
+        const wait = totalMs + inputDelay - performance.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.ceil(wait)));
+        let sentAt = performance.now() - totalMs;
+        for (const [value, direction, duration] of samples) {
+          recordSignalWrite(value, sentAt, sentAt - inputDelay, { label: `步進 ${direction}`, duration: 70 });
+          sentAt += duration;
+        }
+        recordSignalWrite(0, sentAt);
         document.querySelector("[data-signal-toggle]").click();
         document.getElementById("btnConn").click();
       }, { once: true });
