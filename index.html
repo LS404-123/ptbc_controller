@@ -306,6 +306,12 @@
       background: #130b21; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
       font: 12px/1.55 ui-monospace, monospace; font-variant-numeric: tabular-nums;
     }
+    @media (orientation: portrait), (max-height: 460px) {
+      /* 直向手機會旋轉控制介面，面板要接受兩個方向嘅滑動。 */
+      .signal-window { touch-action: pan-x pan-y; }
+      .signal-history summary { padding-block: 13px; font-size: 13px; line-height: 18px; }
+      .signal-log { height: auto; overflow: visible; touch-action: auto; }
+    }
   </style>
 </head>
 <body>
