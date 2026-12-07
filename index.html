@@ -892,6 +892,7 @@ for (const pill of writePills) {
 
 const WRITE_TIMEOUT_MS = 800;
 const NO_RESPONSE_GAP_MS = 18;
+const STEP_TAP_START_LIMIT_MS = 250;
 const WRITE_TIMEOUT = new Error("BLE write timeout");
 
 function nextByte(link) {
@@ -918,6 +919,11 @@ async function writeBleByte(link, val, reverse, movement, wheelStopping, reason)
     const now = performance.now();
     if (reverse && (reverse !== brake || now >= reverse.until)) return false;
     if (movement?.phase === "running" && now >= movement.until) return false;
+    if (movement?.phase === "starting" && movement.tapUntil !== undefined &&
+        (now >= movement.tapUntil || link.ackedByte !== 0)) {
+      cancelStartingDrivePulse(movement);
+      return false;
+    }
     if (method !== "writeValueWithResponse") {
       const wait = (link.lastUnconfirmedWriteAt ?? -Infinity) + NO_RESPONSE_GAP_MS - now;
       if (wait > 0) {
@@ -990,7 +996,7 @@ async function pumpTx(link) {
   const reason = stopping ? "停止保護" : wheelStopping ? "停輪優先" : reverse ? "反向煞車"
     : movement ? (movement.request.step ? "步進" : "微動") : link.inputPending ? "控制變更"
     : link.forceNextTx || "輸出變更";
-  link.inFlight = true;
+  link.inFlight = { idleHeartbeat: reason === "心跳" && val === 0 && link.ackedByte === 0 };
   link.inputPending = false;
   link.forceNextTx = false;
   if (reverse) reverse.sentByte = val;
@@ -1036,7 +1042,7 @@ async function pumpTx(link) {
     }
     if (reverse && reverse === brake) finishBrake();
   } finally {
-    link.inFlight = false;
+    link.inFlight = null;
   }
   if (!link.stopPending && !link.wheelStopPending && !link.inputPending && !link.forceNextTx && link.desiredByte === link.ackedByte) return;
   if (link.ackedByte === -1 && nextByte(link) === val) setTimeout(() => pumpTx(link), 25);
@@ -1126,6 +1132,7 @@ function requestDrivePulse(request) {
 
 function beginDrivePulse(pulse, now) {
   if (pulse.phase !== "starting") return;
+  clearTimeout(pulse.timer);
   pulse.phase = "running";
   pulse.until = now + pulse.request.duration;
   pulse.timer = setTimeout(() => {
@@ -1164,6 +1171,13 @@ function wheelStopCompleted() {
   }
 }
 
+function cancelStartingDrivePulse(pulse) {
+  if (drivePulse !== pulse || pulse.phase !== "starting") return;
+  recordUnsent(pulse.request.bits, "已取消等候");
+  clearDrivePulse();
+  sendControls();
+}
+
 function releaseDrivePulse(request, canceled) {
   if (queuedDrivePulse === request) {
     recordUnsent(request.bits, "已取消等候");
@@ -1171,10 +1185,19 @@ function releaseDrivePulse(request, canceled) {
   }
   const pulse = drivePulse;
   if (pulse?.request !== request) return;
-  if (pulse.phase === "starting" || pulse.phase === "resting") {
-    if (pulse.phase === "starting") recordUnsent(request.bits, "已取消等候");
+  if (pulse.phase === "starting") {
+    const tapUntil = request.pressedAt + STEP_TAP_START_LIMIT_MS;
+    const remaining = tapUntil - performance.now();
+    if (!canceled && request.step && connection?.inFlight?.idleHeartbeat && remaining > 0) {
+      // 只等已停車時嘅心跳完成，保留一步，避免舊操作遲到後突然重播。
+      pulse.repeat = false;
+      pulse.tapUntil = tapUntil;
+      pulse.timer = setTimeout(() => cancelStartingDrivePulse(pulse), Math.ceil(remaining));
+      return;
+    }
+    cancelStartingDrivePulse(pulse);
+  } else if (pulse.phase === "resting") {
     clearDrivePulse();
-    if (pulse.phase === "starting") sendControls();
   } else if (canceled && (pulse.phase === "running" || pulse.phase === "braking")) {
     stopDrivePulse(pulse);
   }
@@ -1228,7 +1251,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false, beforeDo
       const key = stepMode ? "stepMs" : "nudgeMs";
       const duration = Math.max(20, Math.min(300, Number(uiSettings[key]) || DEFAULT_SETTINGS[key]));
       const request = {
-        el, bits: getBits(), duration, step: stepMode,
+        el, bits: getBits(), duration, step: stepMode, pressedAt: performance.now(),
         held: () => pulseRequest === request && heldPointers.size > 0,
       };
       pulseRequest = request;

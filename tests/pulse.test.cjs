@@ -107,6 +107,44 @@ test("方向仍未送出就放手，忙碌結束後不補跑", async () => {
   assert.ok(peer.bytes.slice(start).every((byte) => byte === 0x40));
 });
 
+for (const [outcome, readyAfter] of [["完成", 195], ["逾過起步期限", 251], ["失敗", 195], ["已急停", 195]]) {
+  test(`短撳步進等待全停心跳：${outcome}`, async () => {
+    const { app, peer, writes } = await linked({ stepMs: 70, brakeMs: 0 });
+    app.step();
+    app.get("signals").open = true;
+    const heartbeat = deferred();
+    peer.respond = async () => {
+      await heartbeat.promise;
+      if (outcome === "失敗") throw new Error("heartbeat failed");
+    };
+    const beforeHeartbeat = writes.length;
+    await app.clock.until(() => writes.length > beforeHeartbeat);
+    assert.equal(writes.at(-1).byte, 0);
+    const start = writes.length;
+    const pressedAt = app.clock.now;
+    app.down("▲ 前進");
+    await app.clock.advance(170);
+    app.up("▲ 前進");
+    if (outcome === "已急停") app.click(app.button("■ 急停"));
+    await app.clock.advance(readyAfter - 170);
+    assert.equal(writes.length, start);
+
+    peer.respond = undefined;
+    heartbeat.resolve();
+    await flush();
+    await app.clock.advance(400);
+    if (outcome === "完成") {
+      assert.deepEqual(writes.slice(start, start + 2).map(({ byte, at }) => [byte, at - pressedAt]), [
+        [0x05, readyAfter], [0, readyAfter + 70],
+      ]);
+      assert.match(app.get("scopePlot").innerHTML, /<title>0x05 · \+195 ms/);
+      assert.ok(peer.bytes.slice(start + 2).every((byte) => byte === 0));
+    } else {
+      assert.ok(peer.bytes.slice(start).every((byte) => byte === 0));
+    }
+  });
+}
+
 test("方向回覆較慢時先等方向完成，停車完成才開始計算停頓", async () => {
   const { app, peer, writes } = await linked({ stepMs: 70, stepPauseMs: 110 });
   app.step();
