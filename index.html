@@ -291,6 +291,12 @@
       display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-content: start;
     }
     .settings-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .ble-diagnostics { display: grid; gap: 5px; font-size: 12px; color: var(--muted); }
+    .ble-diagnostics button { justify-self: start; }
+    .ble-diagnostics textarea {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      font: 12px monospace; user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+    }
     .map-row { display: grid; grid-template-columns: 74px 1fr auto; gap: 6px; align-items: center; margin: 4px 0; font-size: 12px; }
     .rev-btn { padding: 5px 8px; font-size: 11px; white-space: nowrap; }
     .rev-btn.is-rev { background: #7c3aed; border-color: var(--accent-glow); color: #fff; }
@@ -356,7 +362,7 @@
   <section class="signal-panel" id="signalPanel" aria-labelledby="signalTitle" tabindex="0" hidden>
     <div class="signal-header">
       <strong id="signalTitle">藍牙訊號</strong>
-      <button class="btn-sm" id="btnClearSignal" type="button">清除紀錄</button>
+      <button class="btn-sm" id="btnClearSignal" type="button" title="清除訊號圖及藍牙診斷紀錄">清除紀錄</button>
     </div>
     <p id="signalEmpty" role="status">連線並送出指令後，就會顯示訊號。</p>
     <table id="signalChart" aria-describedby="signalNote" hidden>
@@ -368,13 +374,13 @@
       </thead>
       <tbody id="signalRows"></tbody>
     </table>
-    <p id="signalNote" hidden>最近 5 段 · 自動重送合併 · 按鍵欄的「—」表示沒有按下時間</p>
+    <p id="signalNote" hidden>最近 5 段 · 持續時間取自瀏覽器兩次寫入的起點 · 同值重送合併 · 診斷紀錄可在設定內複製</p>
   </section>
 
   <div class="settings-overlay" id="settingsDialog" hidden>
     <div class="settings-panel">
       <div class="settings-header">
-        <strong style="font-size:15px;">控制器設定 <small class="settings-version">v1.01</small></strong>
+        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.02</small></strong>
         <div style="display:flex; gap:6px; align-items:center;">
           <button type="button" class="btn-sm" id="btnResetSettings">恢復預設</button>
           <button type="button" class="btn-sm" id="btnCancelSettings">取消</button>
@@ -430,6 +436,11 @@
         </div>
 
         <div class="settings-col">
+          <div class="ble-diagnostics">
+            <button class="btn-sm" type="button" id="btnCopyBleLog">複製藍牙診斷紀錄</button>
+            <span id="bleLogStatus" role="status">自動記錄最近的操作。遇到超時，請在重新整理前複製。</span>
+            <textarea id="bleLogText" aria-label="可手動複製的藍牙診斷紀錄" readonly rows="5" hidden></textarea>
+          </div>
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <h4 style="margin:0; font-size:13px;">M3 機構（A+ / A-）手動設定</h4>
             <button type="button" class="btn-sm" id="btnSwapM3Bits" style="padding:4px 8px; font-size:12px;">⇄ 反轉 M3</button>
@@ -567,6 +578,7 @@ let stepMode = false; // 步進模式: 點一下走一步，按住固定節奏�
 let tickPhase = 0;
 let brakeMask = 0;
 let brakeTimer = null;
+const driveDeadlines = new Map();
 const driveHoldCancelers = new Set();
 
 function clearAllDriveHolds() {
@@ -575,6 +587,7 @@ function clearAllDriveHolds() {
 
 function clearBrake() {
   if (brakeTimer) { clearTimeout(brakeTimer); brakeTimer = null; }
+  driveDeadlines.delete("brake");
   brakeMask = 0;
 }
 
@@ -631,6 +644,61 @@ function updateTxUI() {
 const rttPill = document.getElementById("rttPill");
 const floatRtt = document.getElementById("floatRtt");
 const toHex = (b) => "0x" + (b & 0xff).toString(16).padStart(2, "0").toUpperCase();
+const pageEpoch = performance.timeOrigin ?? Date.now() - performance.now();
+
+const bleLog = [];
+const idleBleLog = [];
+const bleLogText = document.getElementById("bleLogText");
+const bleLogStatus = document.getElementById("bleLogStatus");
+let writeNumber = 0;
+let lastIdleNotification = null;
+let lastBleCapabilities = "";
+const msText = (ms) => `${ms.toFixed(1)} ms`;
+const errorText = (err) => [err?.name, err?.message ?? String(err)].filter(Boolean).join(" ").replace(/\s+/g, " ").slice(0, 240);
+
+function logBle(message, at = performance.now(), idle = false) {
+  const line = `+${msText(at)}  ${message}`;
+  // 閒置心跳只留最近幾筆，待機後仍可找回剛才的操作。
+  if (idle) {
+    idleBleLog.push(line);
+    if (idleBleLog.length > 12) idleBleLog.shift();
+    return;
+  }
+  bleLog.push(...idleBleLog, line);
+  idleBleLog.length = 0;
+  if (bleLog.length > 400) bleLog.splice(0, bleLog.length - 400);
+}
+
+function bleReport() {
+  const source = document.documentElement.dataset.simulatedBle ? "測試頁（模擬藍牙）" : "控制器（Web Bluetooth）";
+  return [
+    `PTBC ${document.getElementById("controllerVersion").textContent} 藍牙診斷 | ${source}`,
+    `頁面起點 ${new Date(pageEpoch).toISOString()} | 瀏覽器 ${navigator.userAgent}`,
+    `最近連線能力 ${lastBleCapabilities || "尚未取得"}`,
+    "時間從頁面起點計算。寫入由瀏覽器量度，裝置通知列出實收資料的首 24 bytes。",
+    "最多保留 400 行操作紀錄及最近幾筆閒置通訊。",
+    ...bleLog, ...idleBleLog,
+  ].join("\n");
+}
+
+document.getElementById("btnCopyBleLog").onclick = async () => {
+  if (!bleLog.length && !idleBleLog.length) {
+    bleLogStatus.textContent = "暫無紀錄。請連線並操作一次，再回來複製。";
+    return;
+  }
+  const report = bleReport();
+  try {
+    await navigator.clipboard.writeText(report);
+    bleLogText.hidden = true;
+    bleLogStatus.textContent = "已複製，可直接貼到對話。";
+  } catch {
+    bleLogStatus.textContent = "請複製下方已選取的文字，再貼到對話。";
+    bleLogText.value = report;
+    bleLogText.hidden = false;
+    bleLogText.focus();
+    bleLogText.select();
+  }
+};
 
 const signalRuns = [];
 const signalPanel = document.getElementById("signalPanel");
@@ -644,13 +712,19 @@ let signalRefresh = null;
 let lastSignalByte = null;
 let signalClearedAt = -1;
 
-function recordSignalWrite(val, sentAt, pressedAt = null) {
+function recordSignalWrite(val, sentAt, pressedAt = null, nudge = null) {
   const changed = val !== lastSignalByte;
   lastSignalByte = val;
   if (sentAt < signalClearedAt || (!changed && pressedAt === null)) return;
   const current = signalRuns[0];
-  if (current?.end === null) current.end = sentAt;
-  signalRuns.unshift({ val, start: sentAt, end: null, pressedAt });
+  if (current?.end === null) {
+    current.end = sentAt;
+    if (current.nudge && changed) {
+      const interval = sentAt - current.start;
+      logBle(`微動 ${current.nudge.id} 圖表 ${toHex(current.val)} → ${toHex(val)}，設定 ${current.nudge.duration} ms，寫入間隔 ${msText(interval)}，超出 ${msText(Math.max(0, interval - current.nudge.duration))}`);
+    }
+  }
+  signalRuns.unshift({ val, start: sentAt, end: null, pressedAt, nudge });
   if (signalRuns.length > 5) signalRuns.pop();
 }
 
@@ -665,7 +739,7 @@ function renderSignalChart() {
   const scale = Math.ceil(Math.max(100, ...active.map(({ ms }) => ms)) / 100) * 100;
   signalScale.textContent = active.length ? `0–${scale} ms` : "";
   signalRows.innerHTML = rows.map(({ val, start, end, ms, disconnected, pressedAt }) => {
-    const date = new Date(performance.timeOrigin + start);
+    const date = new Date(pageEpoch + start);
     const clock = `${date.toTimeString().slice(0, 8)}.${String(date.getMilliseconds()).padStart(3, "0")}`;
     const delay = pressedAt === null ? "—" : `${(start - pressedAt).toFixed(1)} ms`;
     const status = end === null ? " · 持續中" : disconnected ? " · 斷線" : "";
@@ -680,6 +754,10 @@ function renderSignalChart() {
 
 document.getElementById("btnClearSignal").onclick = () => {
   signalClearedAt = performance.now();
+  bleLog.length = idleBleLog.length = 0;
+  bleLogText.value = "";
+  bleLogText.hidden = true;
+  bleLogStatus.textContent = "紀錄已清除。下次操作會重新記錄。";
   signalRuns.length = 0;
   signalRows.textContent = "";
   renderSignalChart();
@@ -700,7 +778,8 @@ signalToggles.forEach((button) => {
 
 let desiredByte = 0;
 let ackedByte = -1;
-let forceNextTx = false;
+let repeatReason = null;
+const HEARTBEAT_MS = 100;
 let confirmTimer = null;
 const cmdQueue = []; // 保證每次按下與放開依序送達，不會在 inFlight 期間被覆蓋吃掉
 let dropCount = 0;
@@ -724,7 +803,7 @@ function updateRttUI(val, ms = 0, ok = true) {
   if (!ok) {
     dropCount++;
     lastFailByte = val;
-    rttPill.textContent = `ACK: ✗ ${toHex(val)} 沒收到 (漏:${dropCount})`;
+    rttPill.textContent = `寫入失敗: ${toHex(val)} (累計:${dropCount})`;
     rttPill.style.color = "#f87171";
     rttPill.classList.remove("ok");
     floatRtt.textContent = `✗${toHex(val)}`;
@@ -734,7 +813,7 @@ function updateRttUI(val, ms = 0, ok = true) {
   lastAckedRtt = ms;
   const shownByte = val !== 0 ? val : (lastAckedCmd ?? 0);
   const failSuffix = dropCount > 0 ? ` | 曾漏:${toHex(lastFailByte)}×${dropCount}` : "";
-  const writeStatus = txMethod === "writeValueWithoutResponse" ? "已寫入" : "已收";
+  const writeStatus = txMethod === "writeValueWithResponse" ? "寫入已回覆" : "寫入完成";
   rttPill.textContent = `${writeStatus}: ${toHex(shownByte)} ✓ ${ms}ms${failSuffix}`;
   rttPill.style.color = dropCount > 0 ? "#facc15" : "";
   rttPill.classList.toggle("ok", dropCount === 0 && ms < 60);
@@ -754,14 +833,10 @@ let txMethod = null;
 let txFastWrite = null;
 let lastWriteAt = 0;
 
-async function writeBleByte(char, buf, startNudge) {
-  const withTimeout = (p, ms = 800) => {
-    let tid;
-    return Promise.race([
-      Promise.resolve(p),
-      new Promise((_, rej) => { tid = setTimeout(() => rej(new Error("BLE write timeout")), ms); }),
-    ]).finally(() => clearTimeout(tid));
-  };
+async function writeBleByte(char, buf, queued, source) {
+  const session = signalSession;
+  const idle = source === "心跳" && buf[0] === 0;
+  const startNudge = queued?.nudge?.start;
   const fastWrite = Boolean(uiSettings.fastWrite ||
     ((nudgeMode || startNudge) && char.properties?.writeWithoutResponse === true));
   if (fastWrite !== txFastWrite) {
@@ -771,22 +846,50 @@ async function writeBleByte(char, buf, startNudge) {
   const order = fastWrite
     ? ["writeValueWithoutResponse", "writeValueWithResponse", "writeValue"]
     : ["writeValueWithResponse", "writeValue", "writeValueWithoutResponse"];
-  const candidates = order.filter((k) => typeof char[k] === "function");
-  if (candidates.includes(txMethod)) candidates.unshift(txMethod);
+  const candidates = [...new Set([txMethod, ...order])].filter((k) => k && typeof char[k] === "function");
   let lastErr;
   for (const method of candidates) {
     const sentAt = performance.now();
     if (startNudge && !startNudge(sentAt)) {
+      logBle(`跳過已到期或取消的微動 ${toHex(buf[0])}`, sentAt);
       if (lastErr) throw lastErr;
       return null;
     }
+    const label = `寫入 #${++writeNumber} ${toHex(buf[0])} ${method}（${source}）`;
+    const wait = queued ? `，排入至寫入 ${msText(sentAt - queued.queuedAt)}` : "";
+    const press = queued?.pressedAt != null ? `，按鍵至寫入 ${msText(sentAt - queued.pressedAt)}` : "";
+    if (!idle) lastIdleNotification = null;
+    logBle(`${label} 開始${wait}${press}`, sentAt, idle);
+    let timeoutId;
+    let timedOut = false;
+    const result = (detail, quiet = false) => {
+      const now = performance.now();
+      logBle(`${label} ${detail}，耗時 ${msText(now - sentAt)}`, now, quiet);
+    };
     try {
-      await withTimeout(char[method](buf));
+      const write = Promise.resolve(char[method](buf)).then(
+        () => result(timedOut ? "逾時後才完成" : "完成", idle && !timedOut),
+        (err) => {
+          if (timedOut) result(`逾時後被拒絕 ${errorText(err)}`);
+          throw err;
+        }
+      );
+      await Promise.race([write, new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          reject(new Error("BLE write timeout"));
+        }, 800);
+      })]);
+      if (session !== signalSession) return null;
       txMethod = method;
       return sentAt;
     } catch (err) {
+      result(`失敗 ${errorText(err)}`);
+      if (session !== signalSession) return null;
       lastErr = err;
       txMethod = null;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
   throw lastErr || new Error("No BLE write method");
@@ -797,29 +900,40 @@ async function pumpTx() {
   const queued = cmdQueue.shift();
   const fromQueue = queued !== undefined;
   const val = queued?.val ?? desiredByte;
-  if (!fromQueue && !forceNextTx && val === ackedByte) return;
+  if (!fromQueue && val === ackedByte) {
+    if (!repeatReason) return;
+    // 短微動和煞車不用重送同一指令；長脈衝仍要定期保活。
+    if (driveDeadlines.size) {
+      const now = performance.now();
+      if (now - lastWriteAt < HEARTBEAT_MS || now >= Math.min(...driveDeadlines.values())) return;
+    }
+  }
   inFlight = true;
   const isHeartbeatOnly = !fromQueue && val === ackedByte;
-  forceNextTx = false;
+  const source = fromQueue ? "操作佇列" : repeatReason || "狀態同步";
+  repeatReason = null;
   const t0 = performance.now();
   const session = signalSession;
   try {
     const buf = new Uint8Array([val]);
-    const sentAt = await writeBleByte(txChar, buf, queued?.startNudge);
-    if (sentAt === null) return;
-    if (session === signalSession) recordSignalWrite(val, sentAt, queued?.pressedAt);
+    const sentAt = await writeBleByte(txChar, buf, queued, source);
+    if (sentAt === null || session !== signalSession) return;
+    if (queued?.nudge) queued.nudge.written = true;
+    recordSignalWrite(val, sentAt, queued?.pressedAt, queued?.nudge);
     lastWriteAt = performance.now();
     ackedByte = val;
     if (!isHeartbeatOnly || lastAckedCmd === null) {
       if (val !== 0 || fromQueue) lastAckedCmd = val;
       updateRttUI(val, Math.round(lastWriteAt - t0), true);
     }
-  } catch {
+  } catch (err) {
+    if (session !== signalSession) return;
+    logBle(`指令 ${toHex(val)} 寫入失敗 ${errorText(err)}`);
     ackedByte = -1;
     updateRttUI(val, 0, false);
   } finally {
-    inFlight = false;
-    if (txChar && (cmdQueue.length > 0 || forceNextTx || desiredByte !== ackedByte)) {
+    if (session === signalSession) inFlight = false;
+    if (session === signalSession && txChar && (cmdQueue.length > 0 || repeatReason || desiredByte !== ackedByte)) {
       if (ackedByte === -1) {
         setTimeout(pumpTx, 25);
       } else if (txMethod === "writeValueWithoutResponse") {
@@ -834,20 +948,29 @@ async function pumpTx() {
   }
 }
 
-function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, startNudge = null) {
-  if (startNudge && (!txChar || cmdQueue.length >= 6)) return false;
+function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, nudge = null) {
+  if (nudge && (!txChar || cmdQueue.length >= 6)) {
+    logBle(`微動 ${nudge.id} 未排入，${txChar ? "佇列已滿" : "藍牙未連線"}`);
+    return false;
+  }
   const b = val & 0xff;
   desiredByte = b;
   if (isStateChange) {
     const pending = cmdQueue[cmdQueue.length - 1];
-    if (pending?.val === b && !startNudge) {
+    if (pending?.val === b && !nudge) {
       if (pressedAt !== null) pending.pressedAt = pressedAt;
+      logBle(`合併佇列內的同值指令 ${toHex(b)}`);
     } else if (cmdQueue.length < 6) {
-      cmdQueue.push({ val: b, pressedAt, startNudge });
+      const queuedAt = performance.now();
+      cmdQueue.push({ val: b, pressedAt, nudge, queuedAt });
+      const press = pressedAt === null ? "" : `，按下於 +${msText(pressedAt)}`;
+      logBle(`排入 ${toHex(b)}，待寫 ${cmdQueue.length} 筆，寫入中=${inFlight}${press}`, queuedAt);
+    } else {
+      logBle(`佇列已滿 ${toHex(b)}，僅更新目標指令`);
     }
     if (confirmTimer) clearTimeout(confirmTimer);
     confirmTimer = setTimeout(() => {
-      forceNextTx = true;
+      repeatReason = "45 ms 補送";
       pumpTx();
     }, 45);
   }
@@ -857,13 +980,13 @@ function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, s
 
 function getPressTime(event) {
   const now = performance.now();
-  const time = event.timeStamp > now ? event.timeStamp - performance.timeOrigin : event.timeStamp;
+  const time = event.timeStamp > now ? event.timeStamp - pageEpoch : event.timeStamp;
   return time >= 0 && time <= now ? time : now;
 }
 
 function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   let nudgeTimer = null;
-  let nudgeStart = null;
+  let nudge = null;
   let minHoldTimer = null;
   let stepOffTimer = null;
   let stepNextTimer = null;
@@ -871,7 +994,8 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   let downAt = 0;
 
   const clearTimers = () => {
-    nudgeStart = null;
+    if (nudge) driveDeadlines.delete(nudge);
+    nudge = null;
     if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
     if (minHoldTimer) { clearTimeout(minHoldTimer); minHoldTimer = null; }
     if (stepOffTimer) { clearTimeout(stepOffTimer); stepOffTimer = null; }
@@ -887,7 +1011,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
 
   const doRelease = (skipBrake = false) => {
     // 停輪已在等上一筆藍牙寫入時，避免在延誤後又送一段反向指令。
-    const canBrake = !skipBrake && (!nudgeStart || (nudgeTimer !== null && !inFlight));
+    const canBrake = !skipBrake && (!nudge || (nudge.written && !inFlight));
     clearTimers();
     if (!targetMap.has(id)) return;
     const prevBits = targetMap.get(id) || 0;
@@ -901,9 +1025,12 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
         brakeMask = rev;
         updateTxUI();
         sendByte(computeMasks().combined, true, true);
+        const due = performance.now() + bMs;
+        driveDeadlines.set("brake", due);
+        logBle(`反向煞車 ${toHex(rev)}，設定 ${bMs} ms，預定結束 +${msText(due)}`);
         brakeTimer = setTimeout(() => {
-          brakeTimer = null;
-          brakeMask = 0;
+          logBle(`反向煞車計時到期，計時偏差 ${msText(performance.now() - due)}，寫入中=${inFlight}`);
+          clearBrake();
           updateTxUI();
           sendByte(computeMasks().combined, true, true);
         }, bMs);
@@ -938,6 +1065,10 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   const down = (e) => {
     const pressedAt = getPressTime(e);
     e.preventDefault();
+    if (allowNudge && !nudgeMode) {
+      const modeText = stepMode ? `步進 ${uiSettings.stepMs} ms` : `按住，點放保底 ${uiSettings.minHoldMs} ms`;
+      logBle(`${id} 按下，${modeText}，反向煞車 ${uiSettings.brakeMs} ms`, pressedAt);
+    }
     clearTimers();
     holding = true;
     if (e.pointerId !== undefined) {
@@ -955,17 +1086,26 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     updateTxUI();
     if (allowNudge && nudgeMode) {
       const duration = Math.max(20, Math.min(300, Number(uiSettings.nudgeMs) || DEFAULT_SETTINGS.nudgeMs));
-      let endsAt = null;
-      const start = (sentAt) => {
-        if (nudgeStart !== start || (endsAt !== null && sentAt >= endsAt)) return false;
-        if (endsAt === null) {
-          endsAt = sentAt + duration;
-          nudgeTimer = setTimeout(doRelease, duration);
-        }
-        return true;
+      logBle(`微動 ${id} 按下，設定 ${duration} ms，反向煞車 ${uiSettings.brakeMs} ms，低延遲設定=${uiSettings.fastWrite}`, pressedAt);
+      const pulse = {
+        id, duration, written: false,
+        start(sentAt) {
+          if (nudge !== pulse) return false;
+          const deadline = driveDeadlines.get(pulse);
+          if (deadline !== undefined) return sentAt < deadline;
+          const due = sentAt + duration;
+          driveDeadlines.set(pulse, due);
+          nudgeTimer = setTimeout(() => {
+            const now = performance.now();
+            logBle(`微動 ${id} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}`, now);
+            doRelease();
+          }, duration);
+          logBle(`微動 ${id} 開始計時，預定結束 +${msText(due)}`, sentAt);
+          return true;
+        },
       };
-      nudgeStart = start;
-      if (!sendByte(computeMasks().combined, true, true, pressedAt, start)) doRelease(true);
+      nudge = pulse;
+      if (!sendByte(computeMasks().combined, true, true, pressedAt, pulse)) doRelease(true);
       return;
     }
     sendByte(computeMasks().combined, true, true, pressedAt);
@@ -974,7 +1114,8 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   const up = (e) => {
     e.preventDefault();
     holding = false;
-    if (nudgeStart) {
+    if (nudge) {
+      logBle(`微動 ${id} ${e.type === "pointercancel" ? "觸控取消" : "放開按鍵"}`, getPressTime(e));
       if (e.type === "pointercancel") doRelease(true);
       return;
     }
@@ -1215,7 +1356,8 @@ function setBleDot(state) {
   else if (state === "busy") floatBleDot.classList.add("busy");
 }
 
-function emergencyStop(pressedAt = null) {
+function emergencyStop(pressedAt = null, reason = "按下急停") {
+  if (txChar) logBle(reason, pressedAt ?? performance.now());
   clearM3Timers();
   clearAllDriveHolds();
   clearBrake();
@@ -1226,12 +1368,27 @@ function emergencyStop(pressedAt = null) {
   if (txChar) sendByte(0, true, true, pressedAt);
 }
 
-window.addEventListener("blur", () => emergencyStop());
+window.addEventListener("blur", () => emergencyStop(null, "視窗失去焦點，急停"));
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) emergencyStop();
+  if (document.hidden) emergencyStop(null, "頁面進入背景，急停");
 });
 
+function onBleNotification(event) {
+  const value = event.target.value;
+  if (event.target !== txChar || !value) return;
+  const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  const hex = Array.from(bytes.subarray(0, 24), toHex).join(" ");
+  const line = `裝置通知（${bytes.length} B）${hex}${bytes.length > 24 ? " …" : ""}`;
+  const idle = !activeDrive.size && !activeAux.size && !cmdQueue.length;
+  logBle(line, performance.now(), idle && line === lastIdleNotification);
+  lastIdleNotification = idle ? line : null;
+}
+
 function cleanup() {
+  if (txChar) {
+    logBle(`藍牙連線結束，待寫 ${cmdQueue.length} 筆，寫入中=${inFlight}`);
+    txChar.removeEventListener?.("characteristicvaluechanged", onBleNotification);
+  }
   signalSession++;
   lastSignalByte = null;
   const current = signalRuns[0];
@@ -1250,7 +1407,7 @@ function cleanup() {
   cmdQueue.length = 0;
   desiredByte = 0;
   ackedByte = -1;
-  forceNextTx = false;
+  repeatReason = null;
   inFlight = false;
   activeDrive.clear();
   activeAux.clear();
@@ -1266,6 +1423,7 @@ function cleanup() {
 btnConn.onclick = async () => {
   if (!navigator.bluetooth) {
     statusEl.textContent = isIOS ? "需用 Bluefy 開啟" : "瀏覽器不支援 BLE";
+    logBle(statusEl.textContent);
     return;
   }
   try {
@@ -1280,10 +1438,20 @@ btnConn.onclick = async () => {
     const svc = await server.getPrimaryService(SVC_UUID);
     txChar = await svc.getCharacteristic(CHR_UUID);
     txMethod = null;
-    await Promise.race([
-      txChar.startNotifications().catch(() => {}),
-      new Promise((r) => setTimeout(r, 800)),
-    ]);
+    const props = txChar.properties;
+    lastBleCapabilities = `write=${props?.write ?? "未知"} writeWithoutResponse=${props?.writeWithoutResponse ?? "未知"} notify=${props?.notify ?? "未知"}`;
+    lastIdleNotification = null;
+    logBle(`已連線 ${lastBleCapabilities}`);
+    if (txChar.startNotifications) {
+      txChar.addEventListener?.("characteristicvaluechanged", onBleNotification);
+      let timer;
+      await Promise.race([
+        txChar.startNotifications().then(() => logBle("裝置通知已啟用"), (err) => logBle(`通知訂閱失敗 ${errorText(err)}`)),
+        new Promise((resolve) => { timer = setTimeout(() => { logBle("等待通知訂閱超過 800 ms"); resolve(); }, 800); }),
+      ]).finally(() => clearTimeout(timer));
+    } else {
+      logBle("此連線無法訂閱裝置通知");
+    }
 
     if (navigator.wakeLock) {
       wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
@@ -1303,8 +1471,8 @@ btnConn.onclick = async () => {
       if (drive === 0 || driveFast || brakeMask !== 0 || nudgeMode || stepMode) {
         if (drive === 0) tickPhase = 0;
         desiredByte = combined;
-        hbCount = (hbCount + 1) % 10;
-        if (hbCount === 1) forceNextTx = true; // 100ms 強制心跳
+        hbCount = (hbCount + 1) % (HEARTBEAT_MS / 10);
+        if (hbCount === 1) repeatReason = "心跳";
         pumpTx();
       } else {
         // 慢速 40% @ 10Hz (40ms ON / 60ms OFF)：僅一般連續按住模式生效；微動與步進維持 100% 全扭力破靜摩擦
@@ -1314,6 +1482,7 @@ btnConn.onclick = async () => {
       }
     }, 10);
   } catch (err) {
+    logBle(`連線失敗 ${errorText(err)}`);
     cleanup();
     const detail = [err?.name, err?.message].filter(Boolean).join(": ");
     statusEl.title = detail;

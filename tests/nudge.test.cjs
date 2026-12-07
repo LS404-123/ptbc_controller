@@ -6,15 +6,16 @@ const vm = require("node:vm");
 
 const html = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const version = html.match(/id="controllerVersion">([^<]+)</)[1];
 
-function controller({ supportsFast = true, confirmed = () => 0 } = {}) {
+function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0 } = {}) {
   let now = 0;
   let nextTimer = 0;
   const timers = new Map();
   const writes = [];
-  const schedule = (callback, delay) => {
+  const schedule = (callback, delay, interval = 0) => {
     const id = ++nextTimer;
-    timers.set(id, { at: now + delay, callback });
+    timers.set(id, { at: now + delay, callback, interval });
     return id;
   };
   const flush = () => new Promise(setImmediate);
@@ -27,7 +28,8 @@ function controller({ supportsFast = true, confirmed = () => 0 } = {}) {
       if (!next) break;
       const [id, timer] = next;
       timers.delete(id);
-      now = timer.at;
+      now = Math.max(now, timer.at);
+      if (timer.interval) timers.set(id, { ...timer, at: now + timer.interval });
       timer.callback();
       await flush();
     }
@@ -37,7 +39,7 @@ function controller({ supportsFast = true, confirmed = () => 0 } = {}) {
   const element = () => ({
     style: {}, dataset: {}, listeners: {},
     classList: { add() {}, remove() {}, toggle() {} },
-    appendChild() {}, querySelectorAll() { return []; },
+    appendChild() {}, querySelectorAll() { return []; }, focus() {}, select() {},
     addEventListener(name, callback) { this.listeners[name] = callback; },
   });
   const elements = new Map();
@@ -46,32 +48,45 @@ function controller({ supportsFast = true, confirmed = () => 0 } = {}) {
     return elements.get(id);
   };
   const button = element();
-  const char = {
-    properties: { writeWithoutResponse: supportsFast },
-    writeValueWithResponse: ([byte]) => {
-      writes.push([now, byte, "confirmed"]);
-      const delay = confirmed(byte);
-      return delay ? new Promise((resolve) => schedule(resolve, delay)) : Promise.resolve();
-    },
-    writeValueWithoutResponse: async ([byte]) => { writes.push([now, byte, "fast"]); },
+  const write = (byte, method, latency) => {
+    writes.push([now, byte, method]);
+    const delay = latency(byte);
+    return delay ? new Promise((resolve) => schedule(resolve, delay)) : Promise.resolve();
   };
+  const char = {
+    ...element(),
+    properties: { write: true, writeWithoutResponse: supportsFast, notify: true },
+    startNotifications: async () => {},
+    writeValueWithResponse: ([byte]) => write(byte, "confirmed", confirmed),
+    writeValueWithoutResponse: ([byte]) => write(byte, "fast", fast),
+  };
+  const device = { ...element(), gatt: { connect: async () => ({
+    getPrimaryService: async () => ({ getCharacteristic: async () => char }),
+  }) } };
+  getElementById("controllerVersion").textContent = version;
   const context = vm.createContext({
     char, button,
     document: {
-      getElementById, body: element(), createElement: element,
+      getElementById, body: element(), documentElement: element(), createElement: element,
       querySelectorAll: () => [], addEventListener() {},
     },
-    navigator: {},
+    navigator: { userAgent: "測試瀏覽器", bluetooth: { requestDevice: async () => device } },
     window: { navigator: {}, matchMedia: () => ({ matches: false }), addEventListener() {} },
     localStorage: { getItem: () => null },
     performance: { now: () => now, timeOrigin: 0 },
     setTimeout: schedule, clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, ms) => schedule(fn, ms, ms), clearInterval: (id) => timers.delete(id),
   });
   const run = (code) => vm.runInContext(code, context);
   run(script);
   run("txChar = char; uiSettings.nudgeMs = 20; bindHoldButton(button, 'forward', () => 5, activeDrive, true)");
   return {
     advance, run, writes,
+    stall(ms) { now += ms; },
+    notify(value) {
+      char.value = value;
+      char.listeners.characteristicvaluechanged({ target: char });
+    },
     pointer(type) { button.listeners[type]({ type, timeStamp: now, preventDefault() {} }); },
   };
 }
@@ -114,6 +129,9 @@ test("逾時的方向指令不會改用其他方式補送", async () => {
   app.pointer("pointerdown");
   await app.advance(900);
   assert.deepEqual(app.writes, [[0, 5, "confirmed"], [825, 0, "confirmed"]]);
+  const report = app.run("bleReport()");
+  assert.match(report, /失敗 Error BLE write timeout，耗時 800\.0 ms/);
+  assert.match(report, /逾時後才完成，耗時 900\.0 ms/);
 });
 
 test("取消仍在等候的微動，不會送出舊方向", async () => {
@@ -124,4 +142,121 @@ test("取消仍在等候的微動，不會送出舊方向", async () => {
   app.pointer("pointercancel");
   await app.advance(120);
   assert.deepEqual(app.writes.map(([, byte]) => byte), [0, 0]);
+});
+
+test("連線後首次心跳不會重送 20 ms 的微動並卡住停止", async () => {
+  let directions = 0;
+  const app = controller({ supportsFast: false, confirmed: (byte) => byte === 5 && ++directions > 1 ? 200 : 0 });
+  await app.run("btnConn.onclick()");
+  app.run("nudgeMode = true; uiSettings.brakeMs = 0");
+  await app.advance(1);
+  app.pointer("pointerdown");
+  await app.advance(220);
+  assert.deepEqual(app.writes.slice(0, 2), [[1, 5, "confirmed"], [21, 0, "confirmed"]]);
+  assert.equal(directions, 1);
+  assert.match(app.run("bleReport()"), /設定 20 ms，寫入間隔 20\.0 ms，超出 0\.0 ms/);
+});
+
+test("反向煞車期間的心跳不會阻礙最終的 0x00", async () => {
+  let brakes = 0;
+  const app = controller({ fast: (byte) => byte === 10 && ++brakes > 1 ? 200 : 0 });
+  await app.run("btnConn.onclick()");
+  app.run("nudgeMode = true");
+  await app.advance(81);
+  app.pointer("pointerdown");
+  await app.advance(200);
+  assert.deepEqual(app.writes.filter(([at]) => at >= 81).slice(0, 3), [
+    [81, 5, "fast"], [101, 10, "fast"], [116, 0, "fast"],
+  ]);
+  assert.equal(brakes, 1);
+});
+
+test("長微動保留心跳，方向指令最多每 100 ms 重送一次", async () => {
+  const app = controller();
+  await app.run("btnConn.onclick()");
+  app.run("nudgeMode = true; uiSettings.nudgeMs = 250; uiSettings.brakeMs = 0");
+  app.pointer("pointerdown");
+  await app.advance(250);
+  const directions = app.writes.filter(([, byte]) => byte === 5);
+  assert.equal(directions.length, 3);
+  assert.ok(directions.slice(1).every(([at], i) => at - directions[i][0] >= 100));
+  assert.deepEqual(app.writes.at(-1), [250, 0, "fast"]);
+});
+
+test("診斷可分辨準時到期、慢寫入和實收通知，斷線後仍可複製", async () => {
+  const app = controller({ supportsFast: false, confirmed: (byte) => byte === 5 ? 240 : 0 });
+  await app.run("btnConn.onclick()");
+  app.run("nudgeMode = true");
+  app.pointer("pointerdown");
+  await app.advance(240);
+  app.notify(new DataView(Uint8Array.of(0, 0xAB, 0xCD, 0).buffer, 1, 2));
+  app.run("cleanup(); navigator.clipboard = { writeText: async (text) => { globalThis.copied = text; } }");
+  await app.run("document.getElementById('btnCopyBleLog').onclick()");
+  const report = app.run("copied");
+  assert.ok(report.startsWith(`PTBC ${version} 藍牙診斷 | 控制器（Web Bluetooth）`));
+  assert.match(report, /\+0\.0 ms .*0x05 writeValueWithResponse（操作佇列） 開始，排入至寫入 0\.0 ms，按鍵至寫入 0\.0 ms/);
+  assert.match(report, /\+20\.0 ms .*計時偏差 0\.0 ms，寫入中=true/);
+  assert.match(report, /\+240\.0 ms .*0x00 writeValueWithResponse（操作佇列） 開始，排入至寫入 220\.0 ms/);
+  assert.match(report, /設定 20 ms，寫入間隔 240\.0 ms，超出 220\.0 ms/);
+  assert.match(report, /裝置通知（2 B）0xAB 0xCD/);
+  assert.match(report, /藍牙連線結束/);
+});
+
+test("瀏覽器延後執行定時器時，診斷顯示計時偏差", async () => {
+  const app = controller();
+  app.run("nudgeMode = true; uiSettings.brakeMs = 0");
+  app.pointer("pointerdown");
+  await app.advance(0);
+  app.stall(200);
+  await app.advance(0);
+  assert.match(app.run("bleReport()"), /計時偏差 180\.0 ms，寫入中=false/);
+  assert.deepEqual(app.writes.at(-1), [200, 0, "fast"]);
+});
+
+test("方向寫入全數失敗時記下原因，且不反轉馬達", async () => {
+  const latency = (byte) => { if (byte === 5) throw new Error("GATT busy"); return 0; };
+  const app = controller({ fast: latency, confirmed: latency });
+  app.run("nudgeMode = true");
+  app.pointer("pointerdown");
+  await app.advance(20);
+  assert.deepEqual(app.writes.map(([, byte]) => byte), [5, 5, 0]);
+  assert.match(app.run("bleReport()"), /0x05 writeValueWithoutResponse.*失敗 Error GATT busy/);
+});
+
+test("持續待機仍可找回上次微動，清除紀錄會一併清空診斷", async () => {
+  const app = controller();
+  await app.run("btnConn.onclick()");
+  app.run("nudgeMode = true");
+  app.pointer("pointerdown");
+  await app.advance(12000);
+  assert.match(app.run("bleReport()"), /微動 forward 按下/);
+  assert.ok(app.run("idleBleLog.length <= 12 && bleLog.length <= 400"));
+  app.run("document.getElementById('btnClearSignal').onclick()");
+  assert.doesNotMatch(app.run("bleReport()"), /微動 forward 按下|寫入 #/);
+});
+
+test("剪貼簿不可用時顯示同一份可手動複製的快照", async () => {
+  const app = controller();
+  app.run("nudgeMode = true");
+  app.pointer("pointerdown");
+  await app.advance(35);
+  const expected = app.run("bleReport()");
+  await app.run("document.getElementById('btnCopyBleLog').onclick()");
+  assert.equal(app.run("bleLogText.hidden"), false);
+  assert.equal(app.run("bleLogText.value"), expected);
+  await app.advance(1000);
+  assert.equal(app.run("bleLogText.value"), expected);
+});
+
+test("舊連線晚完成的寫入不會解鎖新連線正在等候的寫入", async () => {
+  const app = controller({ supportsFast: false, confirmed: (byte) => byte === 5 ? 100 : 200 });
+  app.run("nudgeMode = true");
+  app.pointer("pointerdown");
+  await app.advance(10);
+  app.run("cleanup(); txChar = char; sendByte(0, true, true)");
+  await app.advance(90);
+  assert.equal(app.run("inFlight"), true);
+  assert.equal(app.run("ackedByte"), -1);
+  await app.advance(110);
+  assert.equal(app.run("ackedByte"), 0);
 });

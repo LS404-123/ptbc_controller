@@ -69,6 +69,7 @@
       const response = await fetch("./index.html?signal-test", { cache: "no-store" });
       if (!response.ok) throw new Error("Controller unavailable");
       const app = new DOMParser().parseFromString(await response.text(), "text/html");
+      app.documentElement.dataset.simulatedBle = "true";
       const mock = app.createElement("script");
       mock.textContent = `(${setupSimulatedBluetooth})();`;
       app.head.prepend(mock);
