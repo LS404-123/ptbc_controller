@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>PTBC A01 · 藍牙訊號測試</title>
+  <style>
+    body {
+      margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+      background: #120b1e; color: #f5f3ff; font-family: system-ui, sans-serif;
+    }
+    header {
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px;
+      padding: 8px 12px; border-bottom: 1px solid #4c2b7a; background: #211538;
+    }
+    h1 { margin: 0; font-size: 15px; }
+    p { margin: 0; color: #b8a6d9; font-size: 13px; }
+    #status { padding: 12px; }
+    iframe { flex: 1; width: 100%; min-height: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>藍牙訊號測試</h1>
+    <p>模擬裝置 · 按住「前進」再放開，查看訊號圖。</p>
+  </header>
+  <p id="status" role="status">正在載入控制器…</p>
+  <iframe id="controller" title="模擬藍牙控制器" sandbox="allow-scripts" allow="bluetooth 'none'; screen-wake-lock 'none'" allowfullscreen hidden></iframe>
+  <script>
+    function setupSimulatedBluetooth() {
+      const storage = new Map();
+      Object.defineProperty(window, "localStorage", { value: {
+        getItem: (key) => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+      } });
+      Object.defineProperty(navigator, "serviceWorker", { value: { register: async () => {} } });
+      Object.defineProperty(navigator, "wakeLock", { value: null });
+
+      const characteristic = {
+        startNotifications: async () => {},
+        writeValueWithResponse: async () => {},
+        writeValueWithoutResponse: async () => {},
+      };
+      const device = {
+        name: "PT 模擬裝置",
+        addEventListener() {},
+        gatt: {
+          connected: false,
+          async connect() { this.connected = true; return this; },
+          disconnect() { this.connected = false; },
+          async getPrimaryService() {
+            return { getCharacteristic: async () => characteristic };
+          },
+        },
+      };
+      Object.defineProperty(navigator, "bluetooth", { value: { requestDevice: async () => device } });
+
+      document.addEventListener("DOMContentLoaded", () => {
+        document.querySelector("[data-signal-toggle]").click();
+        document.getElementById("btnConn").click();
+      }, { once: true });
+    }
+
+    const statusEl = document.getElementById("status");
+    const frame = document.getElementById("controller");
+
+    async function loadController() {
+      const response = await fetch("./index.html?signal-test", { cache: "no-store" });
+      if (!response.ok) throw new Error("Controller unavailable");
+      const app = new DOMParser().parseFromString(await response.text(), "text/html");
+      const mock = app.createElement("script");
+      mock.textContent = `(${setupSimulatedBluetooth})();`;
+      app.head.prepend(mock);
+
+      // 桌面側欄較窄，仍以正向顯示；觸控裝置沿用控制器的旋轉方式。
+      const style = app.createElement("style");
+      style.textContent = `@media (orientation: portrait) and (pointer: fine) {
+        .app { position: relative; width: 100%; height: 100%; transform: none; will-change: auto; }
+      }`;
+      app.head.append(style);
+
+      frame.srcdoc = "<!doctype html>" + app.documentElement.outerHTML;
+      frame.hidden = false;
+      statusEl.hidden = true;
+    }
+
+    loadController().catch(() => {
+      statusEl.textContent = "無法載入控制器。請透過本機網站開啟測試頁並重新整理。";
+    });
+  </script>
+</body>
+</html>

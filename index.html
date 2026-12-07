@@ -115,6 +115,25 @@
     .pill.ok { color: #4ade80; border-color: #166534; }
     .spacer { flex: 1; }
 
+    .signal-panel {
+      position: relative; z-index: 1; flex-shrink: 0; max-height: 46%; overflow: auto;
+      touch-action: pan-y; scrollbar-color: var(--border) transparent;
+      padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px; background: #171026;
+      font-size: 12px; font-variant-numeric: tabular-nums;
+    }
+    .signal-panel strong { font-size: 13px; }
+    .signal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .signal-header .btn-sm { padding: 2px 8px; font-size: 12px; }
+    .signal-panel table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+    .signal-panel th, .signal-panel td { padding: 2px 8px 2px 0; text-align: left; }
+    .signal-panel thead { color: var(--muted); }
+    .signal-panel td { border-top: 1px solid #302044; }
+    .signal-panel td:last-child, .signal-panel th:last-child { padding-right: 0; }
+    .signal-panel p { margin: 3px 0; color: var(--muted); }
+    .signal-track { width: 100%; }
+    .signal-track div { height: 8px; background: #302044; }
+    .signal-track span { display: block; height: 100%; background: var(--accent-glow); }
+
     /* 主操控區 */
     .stage { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-height: 0; touch-action: none; }
     .pad-box {
@@ -285,6 +304,7 @@
     <span class="pill" id="txHex">TX: 0x00</span>
     <span class="pill" id="rttPill">ACK: --</span>
     <div class="spacer"></div>
+    <button class="btn-sm" data-signal-toggle aria-controls="signalPanel" aria-expanded="false">訊號圖</button>
     <button class="btn-sm" id="btnMode">模式: 車體+機構</button>
     <button class="btn-sm" id="btnSettings">設定</button>
     <button class="btn-sm" id="btnFull">全螢幕</button>
@@ -300,11 +320,30 @@
     </svg>
     <span class="ble-dot" id="floatBleDot" title="BLE 狀態"></span>
     <span class="pill" id="floatRtt" style="padding:2px 6px; font-size:11px;">--ms</span>
+    <button class="float-btn" data-signal-toggle aria-controls="signalPanel" aria-expanded="false">訊號圖</button>
     <button class="float-btn" id="btnFloatMenu" title="展開工具列">☰ 選單</button>
     <button class="float-btn" id="btnFloatSettings" title="設定">⚙</button>
   </div>
 
   <div class="stage" id="stage"></div>
+
+  <section class="signal-panel" id="signalPanel" aria-labelledby="signalTitle" tabindex="0" hidden>
+    <div class="signal-header">
+      <strong id="signalTitle">藍牙訊號</strong>
+      <button class="btn-sm" id="btnClearSignal" type="button">清除紀錄</button>
+    </div>
+    <p id="signalEmpty" role="status">連線並送出指令後，就會顯示訊號。</p>
+    <table id="signalChart" aria-describedby="signalNote" hidden>
+      <thead>
+        <tr>
+          <th scope="col">指令</th><th scope="col">送出時間</th><th scope="col">按鍵至送出</th>
+          <th scope="col">持續時間</th><th scope="col" id="signalScale"></th>
+        </tr>
+      </thead>
+      <tbody id="signalRows"></tbody>
+    </table>
+    <p id="signalNote" hidden>最近 5 段 · 自動重送合併 · 按鍵欄的「—」表示沒有按下時間</p>
+  </section>
 
   <div class="settings-overlay" id="settingsDialog" hidden>
     <div class="settings-panel">
@@ -567,6 +606,72 @@ const rttPill = document.getElementById("rttPill");
 const floatRtt = document.getElementById("floatRtt");
 const toHex = (b) => "0x" + (b & 0xff).toString(16).padStart(2, "0").toUpperCase();
 
+const signalRuns = [];
+const signalPanel = document.getElementById("signalPanel");
+const signalChart = document.getElementById("signalChart");
+const signalRows = document.getElementById("signalRows");
+const signalScale = document.getElementById("signalScale");
+const signalEmpty = document.getElementById("signalEmpty");
+const signalNote = document.getElementById("signalNote");
+let signalSession = 0;
+let signalRefresh = null;
+let lastSignalByte = null;
+let signalClearedAt = -1;
+
+function recordSignalWrite(val, sentAt, pressedAt = null) {
+  const changed = val !== lastSignalByte;
+  lastSignalByte = val;
+  if (sentAt < signalClearedAt || (!changed && pressedAt === null)) return;
+  const current = signalRuns[0];
+  if (current?.end === null) current.end = sentAt;
+  signalRuns.unshift({ val, start: sentAt, end: null, pressedAt });
+  if (signalRuns.length > 5) signalRuns.pop();
+}
+
+function renderSignalChart() {
+  signalEmpty.hidden = signalRuns.length > 0;
+  signalChart.hidden = signalNote.hidden = signalRuns.length === 0;
+  if (!signalRuns.length) return;
+
+  const now = performance.now();
+  const rows = signalRuns.map((run) => ({ ...run, ms: Math.round((run.end ?? now) - run.start) }));
+  const active = rows.filter(({ val }) => val !== 0);
+  const scale = Math.ceil(Math.max(100, ...active.map(({ ms }) => ms)) / 100) * 100;
+  signalScale.textContent = active.length ? `0–${scale} ms` : "";
+  signalRows.innerHTML = rows.map(({ val, start, end, ms, disconnected, pressedAt }) => {
+    const date = new Date(performance.timeOrigin + start);
+    const clock = `${date.toTimeString().slice(0, 8)}.${String(date.getMilliseconds()).padStart(3, "0")}`;
+    const delay = pressedAt === null ? "—" : `${(start - pressedAt).toFixed(1)} ms`;
+    const status = end === null ? " · 持續中" : disconnected ? " · 斷線" : "";
+    const duration = val === 0 ? "—" : `${ms} ms${status}`;
+    const bar = val === 0 ? "" : `<div aria-hidden="true"><span style="width:${ms / scale * 100}%"></span></div>`;
+    return `<tr>
+      <td><code>${toHex(val)}</code></td><td>${clock}</td><td>${delay}</td><td>${duration}</td>
+      <td class="signal-track">${bar}</td>
+    </tr>`;
+  }).join("");
+}
+
+document.getElementById("btnClearSignal").onclick = () => {
+  signalClearedAt = performance.now();
+  signalRuns.length = 0;
+  signalRows.textContent = "";
+  renderSignalChart();
+  signalEmpty.textContent = "紀錄已清除。指令變更或重新連線後會顯示新紀錄。";
+};
+
+const signalToggles = document.querySelectorAll("[data-signal-toggle]");
+signalToggles.forEach((button) => {
+  button.onclick = () => {
+    const open = signalPanel.hidden;
+    signalPanel.hidden = !open;
+    signalToggles.forEach((toggle) => toggle.setAttribute("aria-expanded", String(open)));
+    clearInterval(signalRefresh);
+    signalRefresh = open ? setInterval(renderSignalChart, 100) : null;
+    if (open) renderSignalChart();
+  };
+});
+
 let desiredByte = 0;
 let ackedByte = -1;
 let forceNextTx = false;
@@ -635,8 +740,9 @@ async function writeBleByte(char, buf) {
   const candidates = order.filter((k) => typeof char[k] === "function");
   if (txMethod && candidates.includes(txMethod)) {
     try {
+      const sentAt = performance.now();
       await withTimeout(char[txMethod](buf));
-      return;
+      return sentAt;
     } catch {
       txMethod = null;
     }
@@ -644,9 +750,10 @@ async function writeBleByte(char, buf) {
   let lastErr;
   for (const method of candidates) {
     try {
+      const sentAt = performance.now();
       await withTimeout(char[method](buf));
       txMethod = method;
-      return;
+      return sentAt;
     } catch (err) {
       lastErr = err;
     }
@@ -656,16 +763,19 @@ async function writeBleByte(char, buf) {
 
 async function pumpTx() {
   if (!txChar || inFlight) return;
-  const fromQueue = cmdQueue.length > 0;
-  const val = fromQueue ? cmdQueue.shift() : desiredByte;
+  const queued = cmdQueue.shift();
+  const fromQueue = queued !== undefined;
+  const val = queued?.val ?? desiredByte;
   if (!fromQueue && !forceNextTx && val === ackedByte) return;
   inFlight = true;
   const isHeartbeatOnly = !fromQueue && val === ackedByte;
   forceNextTx = false;
   const t0 = performance.now();
+  const session = signalSession;
   try {
     const buf = new Uint8Array([val]);
-    await writeBleByte(txChar, buf);
+    const sentAt = await writeBleByte(txChar, buf);
+    if (session === signalSession) recordSignalWrite(val, sentAt, queued?.pressedAt);
     lastWriteAt = performance.now();
     ackedByte = val;
     if (!isHeartbeatOnly || lastAckedCmd === null) {
@@ -692,12 +802,15 @@ async function pumpTx() {
   }
 }
 
-function sendByte(val, _fast = false, isStateChange = false) {
+function sendByte(val, _fast = false, isStateChange = false, pressedAt = null) {
   const b = val & 0xff;
   desiredByte = b;
   if (isStateChange) {
-    if (cmdQueue[cmdQueue.length - 1] !== b && cmdQueue.length < 6) {
-      cmdQueue.push(b);
+    const pending = cmdQueue[cmdQueue.length - 1];
+    if (pending?.val === b) {
+      if (pressedAt !== null) pending.pressedAt = pressedAt;
+    } else if (cmdQueue.length < 6) {
+      cmdQueue.push({ val: b, pressedAt });
     }
     if (confirmTimer) clearTimeout(confirmTimer);
     confirmTimer = setTimeout(() => {
@@ -706,6 +819,12 @@ function sendByte(val, _fast = false, isStateChange = false) {
     }, 45);
   }
   pumpTx();
+}
+
+function getPressTime(event) {
+  const now = performance.now();
+  const time = event.timeStamp > now ? event.timeStamp - performance.timeOrigin : event.timeStamp;
+  return time >= 0 && time <= now ? time : now;
 }
 
 function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
@@ -757,7 +876,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     sendByte(computeMasks().combined, true, true);
   };
 
-  const startStep = () => {
+  const startStep = (pressedAt = null) => {
     clearTimers();
     clearBrake();
     downAt = performance.now();
@@ -765,7 +884,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     el.classList.add("active");
     if (navigator.vibrate) navigator.vibrate(10);
     updateTxUI();
-    sendByte(computeMasks().combined, true, true);
+    sendByte(computeMasks().combined, true, true, pressedAt);
     const sMs = Math.max(20, Math.min(300, Number(uiSettings.stepMs) || 70));
     stepOffTimer = setTimeout(() => {
       stepOffTimer = null;
@@ -779,6 +898,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   };
 
   const down = (e) => {
+    const pressedAt = getPressTime(e);
     e.preventDefault();
     clearTimers();
     holding = true;
@@ -786,7 +906,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
       try { el.setPointerCapture(e.pointerId); } catch {}
     }
     if (allowNudge && stepMode) {
-      startStep();
+      startStep(pressedAt);
       return;
     }
     if (targetMap === activeDrive) clearBrake();
@@ -795,7 +915,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
     el.classList.add("active");
     if (navigator.vibrate) navigator.vibrate(12);
     updateTxUI();
-    sendByte(computeMasks().combined, true, true);
+    sendByte(computeMasks().combined, true, true, pressedAt);
     if (allowNudge && nudgeMode) {
       nudgeTimer = setTimeout(doRelease, uiSettings.nudgeMs);
     }
@@ -855,6 +975,7 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
     return;
   }
   el.addEventListener("pointerdown", (e) => {
+    const pressedAt = getPressTime(e);
     e.preventDefault();
     if (modeType === "toggle") {
       if (activeAux.has(id)) {
@@ -866,7 +987,7 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
       }
       if (navigator.vibrate) navigator.vibrate(12);
       updateTxUI();
-      sendByte(computeMasks().combined, true, true);
+      sendByte(computeMasks().combined, true, true, pressedAt);
       return;
     }
     if (modeType === "pulse") {
@@ -876,7 +997,7 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
       el.classList.add("active");
       if (navigator.vibrate) navigator.vibrate(12);
       updateTxUI();
-      sendByte(computeMasks().combined, true, true);
+      sendByte(computeMasks().combined, true, true, pressedAt);
       const ms = Math.max(20, Math.min(5000, Number(cfg.pulseMs) || 250));
       m3Timers.set(id, setTimeout(() => {
         m3Timers.delete(id);
@@ -995,7 +1116,7 @@ function renderStage() {
       const b = makePadBtn(label, sub, null, null, null, false, cls || "");
       b.addEventListener("pointerdown", (e) => {
         e.preventDefault();
-        emergencyStop();
+        emergencyStop(getPressTime(e));
       });
       dpadGrid.appendChild(b);
       return;
@@ -1040,7 +1161,7 @@ function setBleDot(state) {
   else if (state === "busy") floatBleDot.classList.add("busy");
 }
 
-function emergencyStop() {
+function emergencyStop(pressedAt = null) {
   clearM3Timers();
   clearAllDriveHolds();
   clearBrake();
@@ -1048,15 +1169,22 @@ function emergencyStop() {
   activeAux.clear();
   document.querySelectorAll(".pad-btn.active").forEach((el) => el.classList.remove("active"));
   updateTxUI();
-  if (txChar) sendByte(0, true, true);
+  if (txChar) sendByte(0, true, true, pressedAt);
 }
 
-window.addEventListener("blur", emergencyStop);
+window.addEventListener("blur", () => emergencyStop());
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) emergencyStop();
 });
 
 function cleanup() {
+  signalSession++;
+  lastSignalByte = null;
+  const current = signalRuns[0];
+  if (current && current.end === null) {
+    current.end = performance.now();
+    current.disconnected = true;
+  }
   if (timerId) { clearInterval(timerId); timerId = null; }
   if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
