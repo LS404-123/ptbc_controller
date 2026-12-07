@@ -213,6 +213,49 @@ test("瀏覽器延後執行定時器時，診斷顯示計時偏差", async () =>
   assert.deepEqual(app.writes.at(-1), [200, 0, "fast"]);
 });
 
+test("實機時序：20 ms 微動的寫入回呼先於遲到的計時器，錯過煞車時段便直接停止", async () => {
+  const app = controller();
+  await app.run("btnConn.onclick()");
+  app.run("nudgeMode = true; uiSettings.brakeMs = 10");
+  app.pointer("pointerdown");
+  // 藍牙完成回呼可在主執行緒恢復時先於積壓的定時器執行。
+  app.stall(192.9);
+  await app.advance(0);
+  assert.deepEqual(app.writes, [[0, 5, "fast"], [192.9, 0, "fast"]]);
+  const report = app.run("bleReport()");
+  assert.match(report, /writeValueWithoutResponse.*完成，耗時 192\.9 ms/);
+  assert.match(report, /已從藍牙方法返回，呼叫本身耗時 0\.0 ms/);
+  assert.match(report, /期間 10 ms 控制迴圈執行 1 次/);
+  assert.match(report, /計時偏差 172\.9 ms，寫入中=false/);
+  assert.match(report, /煞車時段已過/);
+});
+
+test("20 ms 微動晚 6 ms 結束時，只使用剩餘 4 ms 的反向煞車", async () => {
+  const app = controller();
+  app.run("nudgeMode = true; uiSettings.brakeMs = 10");
+  app.pointer("pointerdown");
+  await app.advance(0);
+  app.stall(26);
+  await app.advance(4);
+  assert.deepEqual(app.writes, [[0, 5, "fast"], [26, 10, "fast"], [30, 0, "fast"]]);
+});
+
+test("反向寫入被拒絕時若煞車時段已完結，不再改用其他方法補送反向", async () => {
+  const app = controller({ fast: (byte) => byte === 10 ? 15 : 0 });
+  app.run(`
+    nudgeMode = true; uiSettings.brakeMs = 10;
+    const fast = char.writeValueWithoutResponse;
+    char.writeValueWithoutResponse = async (buf) => {
+      await fast(buf);
+      if (buf[0] === 10) throw new Error("GATT busy");
+    };
+  `);
+  app.pointer("pointerdown");
+  await app.advance(100);
+  assert.deepEqual(app.writes.filter(([, byte]) => byte === 10), [[20, 10, "fast"]]);
+  assert.equal(app.writes.at(-1)[1], 0);
+});
+
 test("方向寫入全數失敗時記下原因，且不反轉馬達", async () => {
   const latency = (byte) => { if (byte === 5) throw new Error("GATT busy"); return 0; };
   const app = controller({ fast: latency, confirmed: latency });

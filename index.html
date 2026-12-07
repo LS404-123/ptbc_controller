@@ -380,7 +380,7 @@
   <div class="settings-overlay" id="settingsDialog" hidden>
     <div class="settings-panel">
       <div class="settings-header">
-        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.02</small></strong>
+        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.03</small></strong>
         <div style="display:flex; gap:6px; align-items:center;">
           <button type="button" class="btn-sm" id="btnResetSettings">恢復預設</button>
           <button type="button" class="btn-sm" id="btnCancelSettings">取消</button>
@@ -832,11 +832,13 @@ rttPill.onclick = () => {
 let txMethod = null;
 let txFastWrite = null;
 let lastWriteAt = 0;
+let controlTicks = 0;
 
 async function writeBleByte(char, buf, queued, source) {
   const session = signalSession;
   const idle = source === "心跳" && buf[0] === 0;
   const startNudge = queued?.nudge?.start;
+  const brakeDue = brakeMask && (buf[0] & brakeMask) ? driveDeadlines.get("brake") : undefined;
   const fastWrite = Boolean(uiSettings.fastWrite ||
     ((nudgeMode || startNudge) && char.properties?.writeWithoutResponse === true));
   if (fastWrite !== txFastWrite) {
@@ -867,7 +869,13 @@ async function writeBleByte(char, buf, queued, source) {
       logBle(`${label} ${detail}，耗時 ${msText(now - sentAt)}`, now, quiet);
     };
     try {
-      const write = Promise.resolve(char[method](buf)).then(
+      const calledAt = performance.now();
+      const pending = char[method](buf);
+      if (startNudge) {
+        const returnedAt = performance.now();
+        logBle(`${label} 已從藍牙方法返回，呼叫本身耗時 ${msText(returnedAt - calledAt)}`, returnedAt);
+      }
+      const write = Promise.resolve(pending).then(
         () => result(timedOut ? "逾時後才完成" : "完成", idle && !timedOut),
         (err) => {
           if (timedOut) result(`逾時後被拒絕 ${errorText(err)}`);
@@ -888,6 +896,7 @@ async function writeBleByte(char, buf, queued, source) {
       if (session !== signalSession) return null;
       lastErr = err;
       txMethod = null;
+      if (brakeDue !== undefined && (performance.now() >= brakeDue || driveDeadlines.get("brake") !== brakeDue)) throw err;
     } finally {
       clearTimeout(timeoutId);
     }
@@ -1010,30 +1019,33 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   }
 
   const doRelease = (skipBrake = false) => {
-    // 停輪已在等上一筆藍牙寫入時，避免在延誤後又送一段反向指令。
-    const canBrake = !skipBrake && (!nudge || (nudge.written && !inFlight));
+    const nudgeDue = driveDeadlines.get(nudge);
+    const canBrake = !skipBrake && (!nudge || (nudge.written && !inFlight && !cmdQueue.length));
     clearTimers();
     if (!targetMap.has(id)) return;
     const prevBits = targetMap.get(id) || 0;
     targetMap.delete(id);
     el.classList.remove("active");
     const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
+    // 微動和反向煞車共用同一條時間線，晚執行的回呼不能重開一段煞車。
+    const due = (nudgeDue ?? performance.now()) + bMs;
     if (canBrake && targetMap === activeDrive && activeDrive.size === 0 && bMs > 0) {
       const rev = invertDriveBits(prevBits);
-      if (rev) {
+      if (performance.now() >= due) {
+        logBle(`微動 ${id} 煞車時段已過，直接停輪`);
+      } else if (rev) {
         clearBrake();
         brakeMask = rev;
+        driveDeadlines.set("brake", due);
         updateTxUI();
         sendByte(computeMasks().combined, true, true);
-        const due = performance.now() + bMs;
-        driveDeadlines.set("brake", due);
         logBle(`反向煞車 ${toHex(rev)}，設定 ${bMs} ms，預定結束 +${msText(due)}`);
         brakeTimer = setTimeout(() => {
           logBle(`反向煞車計時到期，計時偏差 ${msText(performance.now() - due)}，寫入中=${inFlight}`);
           clearBrake();
           updateTxUI();
           sendByte(computeMasks().combined, true, true);
-        }, bMs);
+        }, Math.max(0, due - performance.now()));
         return;
       }
     }
@@ -1094,10 +1106,11 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
           const deadline = driveDeadlines.get(pulse);
           if (deadline !== undefined) return sentAt < deadline;
           const due = sentAt + duration;
+          const ticksAtStart = controlTicks;
           driveDeadlines.set(pulse, due);
           nudgeTimer = setTimeout(() => {
             const now = performance.now();
-            logBle(`微動 ${id} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}`, now);
+            logBle(`微動 ${id} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}，期間 10 ms 控制迴圈執行 ${controlTicks - ticksAtStart} 次`, now);
             doRelease();
           }, duration);
           logBle(`微動 ${id} 開始計時，預定結束 +${msText(due)}`, sentAt);
@@ -1467,6 +1480,7 @@ btnConn.onclick = async () => {
     ackedByte = -1;
     let hbCount = 0;
     timerId = setInterval(() => {
+      controlTicks++;
       const { drive, aux, combined } = computeMasks();
       if (drive === 0 || driveFast || brakeMask !== 0 || nudgeMode || stepMode) {
         if (drive === 0) tickPhase = 0;
