@@ -402,7 +402,7 @@
   <div class="settings-overlay" id="settingsDialog" hidden>
     <div class="settings-panel">
       <div class="settings-header">
-        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.05</small></strong>
+        <strong style="font-size:15px;">控制器設定 <small class="settings-version" id="controllerVersion">v1.06</small></strong>
         <div style="display:flex; gap:6px; align-items:center;">
           <button type="button" class="btn-sm" id="btnResetSettings">恢復預設</button>
           <button type="button" class="btn-sm" id="btnCancelSettings">取消</button>
@@ -600,16 +600,16 @@ let stepMode = false; // 步進模式: 點一下走一步，按住固定節奏�
 let tickPhase = 0;
 let brakeMask = 0;
 let brakeTimer = null;
-const driveDeadlines = new Map();
-const driveHoldCancelers = new Set();
+const pulseDeadlines = new Map();
+const holdCancelers = new Set();
 
-function clearAllDriveHolds() {
-  for (const fn of driveHoldCancelers) fn();
+function clearAllHolds() {
+  for (const fn of holdCancelers) fn();
 }
 
 function clearBrake() {
   if (brakeTimer) { clearTimeout(brakeTimer); brakeTimer = null; }
-  driveDeadlines.delete("brake");
+  pulseDeadlines.delete("brake");
   brakeMask = 0;
 }
 
@@ -768,9 +768,10 @@ function renderSignalChart() {
   const target = stepMode || nudgeMode ? drivePulseDuration(stepMode)
     : signalRuns.find(run => run.pulse)?.pulse.duration;
   if (target != null) {
-    signalChart.dataset.target = String(target);
-    signalChart.style.setProperty("--target-x", `${target / SIGNAL_SCALE_MS * 100}%`);
-    signalTarget.textContent = `${stepMode || nudgeMode ? "預期" : "上次預期"} ${target} ms`;
+    if (target <= SIGNAL_SCALE_MS) signalChart.dataset.target = String(target);
+    else delete signalChart.dataset.target;
+    signalChart.style.setProperty("--target-x", `${Math.min(100, target / SIGNAL_SCALE_MS * 100)}%`);
+    signalTarget.textContent = `${stepMode || nudgeMode ? "預期" : "上次預期"} ${target} ms${target > SIGNAL_SCALE_MS ? "（超出時間尺）" : ""}`;
   } else {
     delete signalChart.dataset.target;
     signalTarget.textContent = "";
@@ -879,9 +880,10 @@ async function writeBleByte(char, buf, queued, source) {
   const session = signalSession;
   const idle = source === "心跳" && buf[0] === 0;
   const pulse = queued?.pulse;
-  const brakeDue = brakeMask && (buf[0] & brakeMask) ? driveDeadlines.get("brake") : undefined;
+  const queuedM3Pulse = queued ? queued.m3Pulse : m3Pulse;
+  const brakeDue = brakeMask && (buf[0] & brakeMask) ? pulseDeadlines.get("brake") : undefined;
   const fastWrite = Boolean(uiSettings.fastWrite ||
-    ((nudgeMode || stepMode || pulse) && char.properties?.writeWithoutResponse === true));
+    ((nudgeMode || stepMode || pulse || queuedM3Pulse) && char.properties?.writeWithoutResponse === true));
   if (fastWrite !== txFastWrite) {
     txMethod = null;
     txFastWrite = fastWrite;
@@ -897,6 +899,10 @@ async function writeBleByte(char, buf, queued, source) {
       logBle(`跳過已到期或取消的${pulse.label} ${toHex(buf[0])}`, sentAt);
       if (lastErr) throw lastErr;
       return null;
+    }
+    // 其他馬達的排隊或重試指令可能仍帶有已結束的 M3 位元。
+    if (queuedM3Pulse && (queuedM3Pulse !== m3Pulse || sentAt >= pulseDeadlines.get(queuedM3Pulse))) {
+      buf[0] &= ~queuedM3Pulse.bits;
     }
     const label = `寫入 #${++writeNumber} ${toHex(buf[0])} ${method}（${source}）`;
     const wait = queued ? `，排入至寫入 ${msText(sentAt - queued.queuedAt)}` : "";
@@ -937,7 +943,7 @@ async function writeBleByte(char, buf, queued, source) {
       if (session !== signalSession) return null;
       lastErr = err;
       txMethod = null;
-      if (brakeDue !== undefined && (performance.now() >= brakeDue || driveDeadlines.get("brake") !== brakeDue)) throw err;
+      if (brakeDue !== undefined && (performance.now() >= brakeDue || pulseDeadlines.get("brake") !== brakeDue)) throw err;
     } finally {
       clearTimeout(timeoutId);
     }
@@ -949,13 +955,13 @@ async function pumpTx() {
   if (!txChar || inFlight) return;
   const queued = cmdQueue.shift();
   const fromQueue = queued !== undefined;
-  const val = queued?.val ?? desiredByte;
+  let val = queued?.val ?? desiredByte;
   if (!fromQueue && val === ackedByte) {
     if (!repeatReason) return;
     // 短步進、微動和煞車不用重送同一指令；長脈衝仍要定期保活。
-    if (driveDeadlines.size) {
+    if (pulseDeadlines.size) {
       const now = performance.now();
-      if (now - lastWriteAt < HEARTBEAT_MS || now >= Math.min(...driveDeadlines.values())) return;
+      if (now - lastWriteAt < HEARTBEAT_MS || now >= Math.min(...pulseDeadlines.values())) return;
     }
   }
   inFlight = true;
@@ -968,6 +974,7 @@ async function pumpTx() {
     const buf = new Uint8Array([val]);
     const sentAt = await writeBleByte(txChar, buf, queued, source);
     if (sentAt === null || session !== signalSession) return;
+    val = buf[0];
     if (queued?.pulse) queued.pulse.written = true;
     recordSignalWrite(val, sentAt, queued?.pressedAt, queued?.pulse);
     lastWriteAt = performance.now();
@@ -998,7 +1005,7 @@ async function pumpTx() {
   }
 }
 
-function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, pulse = null) {
+function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, pulse = null, m3State = m3Pulse) {
   if (pulse && (!txChar || cmdQueue.length >= 6)) {
     logBle(`${pulse.label} 未排入，${txChar ? "佇列已滿" : "藍牙未連線"}`);
     return false;
@@ -1007,12 +1014,12 @@ function sendByte(val, _fast = false, isStateChange = false, pressedAt = null, p
   desiredByte = b;
   if (isStateChange) {
     const pending = cmdQueue[cmdQueue.length - 1];
-    if (pending?.val === b && !pulse) {
+    if (pending?.val === b && !pulse && pending.m3Pulse === m3State) {
       if (pressedAt !== null) pending.pressedAt = pressedAt;
       logBle(`合併佇列內的同值指令 ${toHex(b)}`);
     } else if (cmdQueue.length < 6) {
       const queuedAt = performance.now();
-      cmdQueue.push({ val: b, pressedAt, pulse, queuedAt });
+      cmdQueue.push({ val: b, pressedAt, pulse, m3Pulse: m3State, queuedAt });
       const press = pressedAt === null ? "" : `，按下於 +${msText(pressedAt)}`;
       logBle(`排入 ${toHex(b)}，待寫 ${cmdQueue.length} 筆，寫入中=${inFlight}${press}`, queuedAt);
     } else {
@@ -1034,8 +1041,46 @@ function getPressTime(event) {
   return time >= 0 && time <= now ? time : now;
 }
 
-function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
-  let pulseTimer = null;
+function bindAndroidMotorTouch(el, id, enabled = () => true) {
+  if (!/Android/i.test(navigator.userAgent)) return;
+  // 接手首次觸控，避免 Chromium 等待手勢時暫緩計時器。只有 pointerdown 會啟動馬達。
+  el.addEventListener("touchstart", (e) => {
+    if (!enabled()) return;
+    if (e.cancelable) e.preventDefault();
+    logBle(`Android ${id} touchstart，允許取消=${e.cancelable}，已取消預設手勢=${e.defaultPrevented}`);
+  }, { passive: false });
+}
+
+function makeTimedPulse(label, duration, onExpire) {
+  let timer = null;
+  let cancelled = false;
+  const pulse = {
+    label, duration, written: false,
+    start(sentAt) {
+      if (cancelled) return false;
+      const deadline = pulseDeadlines.get(pulse);
+      if (deadline !== undefined) return sentAt < deadline;
+      const due = sentAt + duration;
+      const ticksAtStart = controlTicks;
+      pulseDeadlines.set(pulse, due);
+      timer = setTimeout(() => {
+        const now = performance.now();
+        logBle(`${label} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}，期間 10 ms 控制迴圈執行 ${controlTicks - ticksAtStart} 次`, now);
+        onExpire();
+      }, duration);
+      logBle(`${label} 開始計時，預定結束 +${msText(due)}`, sentAt);
+      return true;
+    },
+    cancel() {
+      cancelled = true;
+      clearTimeout(timer);
+      pulseDeadlines.delete(pulse);
+    },
+  };
+  return pulse;
+}
+
+function bindHoldButton(el, id, getBits, targetMap, allowNudge = false, onPress = null) {
   let activePulse = null;
   let minHoldTimer = null;
   let stepNextTimer = null;
@@ -1043,23 +1088,20 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   let downAt = 0;
 
   const clearTimers = () => {
-    if (activePulse) driveDeadlines.delete(activePulse);
+    activePulse?.cancel();
     activePulse = null;
-    if (pulseTimer) { clearTimeout(pulseTimer); pulseTimer = null; }
     if (minHoldTimer) { clearTimeout(minHoldTimer); minHoldTimer = null; }
     if (stepNextTimer) { clearTimeout(stepNextTimer); stepNextTimer = null; }
   };
 
-  if (targetMap === activeDrive) {
-    driveHoldCancelers.add(() => {
-      holding = false;
-      clearTimers();
-    });
-  }
+  holdCancelers.add(() => {
+    holding = false;
+    clearTimers();
+  });
 
   const doRelease = (skipBrake = false) => {
     const pulse = activePulse;
-    const pulseDue = driveDeadlines.get(pulse);
+    const pulseDue = pulseDeadlines.get(pulse);
     const canBrake = !skipBrake && (!pulse || (pulse.written && !inFlight && !cmdQueue.length));
     clearTimers();
     if (!targetMap.has(id)) return;
@@ -1076,7 +1118,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
       } else if (rev) {
         clearBrake();
         brakeMask = rev;
-        driveDeadlines.set("brake", due);
+        pulseDeadlines.set("brake", due);
         updateTxUI();
         sendByte(computeMasks().combined, true, true);
         logBle(`反向煞車 ${toHex(rev)}，設定 ${bMs} ms，預定結束 +${msText(due)}`);
@@ -1106,29 +1148,14 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
       const duration = drivePulseDuration(isStep);
       const label = `${isStep ? "步進" : "微動"} ${id}`;
       if (!isStep) logBle(`${label} 按下，設定 ${duration} ms，反向煞車 ${uiSettings.brakeMs} ms，低延遲設定=${uiSettings.fastWrite}`, pressedAt);
-      const pulse = {
-        label, duration, written: false,
-        start(sentAt) {
-          if (activePulse !== pulse) return false;
-          const deadline = driveDeadlines.get(pulse);
-          if (deadline !== undefined) return sentAt < deadline;
-          const due = sentAt + duration;
-          const ticksAtStart = controlTicks;
-          driveDeadlines.set(pulse, due);
-          pulseTimer = setTimeout(() => {
-            const now = performance.now();
-            logBle(`${label} 計時到期，預定 +${msText(due)}，計時偏差 ${msText(now - due)}，寫入中=${inFlight}，期間 10 ms 控制迴圈執行 ${controlTicks - ticksAtStart} 次`, now);
-            doRelease();
-            if (isStep && holding && stepMode) {
-              const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
-              const pMs = Math.max(40, Math.min(500, Number(uiSettings.stepPauseMs) || DEFAULT_SETTINGS.stepPauseMs));
-              stepNextTimer = setTimeout(() => { if (holding && stepMode) startDrive(); }, bMs + pMs);
-            }
-          }, duration);
-          logBle(`${label} 開始計時，預定結束 +${msText(due)}`, sentAt);
-          return true;
-        },
-      };
+      const pulse = makeTimedPulse(label, duration, () => {
+        doRelease();
+        if (isStep && holding && stepMode) {
+          const bMs = Math.max(0, Math.min(150, Number(uiSettings.brakeMs) || 0));
+          const pMs = Math.max(40, Math.min(500, Number(uiSettings.stepPauseMs) || DEFAULT_SETTINGS.stepPauseMs));
+          stepNextTimer = setTimeout(() => { if (holding && stepMode) startDrive(); }, bMs + pMs);
+        }
+      });
       activePulse = pulse;
       if (!sendByte(computeMasks().combined, true, true, pressedAt, pulse)) doRelease(true);
       return;
@@ -1144,6 +1171,7 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
       logBle(`${id} 按下，${modeText}，反向煞車 ${uiSettings.brakeMs} ms`, pressedAt);
     }
     holding = true;
+    onPress?.();
     if (e.pointerId !== undefined) {
       try { el.setPointerCapture(e.pointerId); } catch {}
     }
@@ -1174,33 +1202,23 @@ function bindHoldButton(el, id, getBits, targetMap, allowNudge = false) {
   el.addEventListener("pointerdown", down);
   el.addEventListener("pointerup", up);
   el.addEventListener("pointercancel", up);
-  if (allowNudge && /Android/i.test(navigator.userAgent)) {
-    // 明確接手首個觸控，避免 Chromium 等待手勢時暫緩計時器。方向指令仍由 pointerdown 送出。
-    el.addEventListener("touchstart", (e) => {
-      if (!nudgeMode && !stepMode) return;
-      if (e.cancelable) e.preventDefault();
-      logBle(`Android ${id} touchstart，允許取消=${e.cancelable}，已取消預設手勢=${e.defaultPrevented}`);
-    }, { passive: false });
-  }
+  if (allowNudge) bindAndroidMotorTouch(el, id, () => nudgeMode || stepMode);
 }
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-const m3Timers = new Map();
+let m3Pulse = null;
 const m3Buttons = new Map();
 
-function clearM3Timers() {
-  for (const t of m3Timers.values()) clearTimeout(t);
-  m3Timers.clear();
+function clearM3Pulse() {
+  m3Pulse?.cancel();
+  m3Pulse = null;
 }
 
 function clearM3Direction(id) {
-  if (m3Timers.has(id)) {
-    clearTimeout(m3Timers.get(id));
-    m3Timers.delete(id);
-  }
+  if (m3Pulse?.id === id) clearM3Pulse();
   activeAux.delete(id);
   const btn = m3Buttons.get(id);
   if (btn) btn.classList.remove("active");
@@ -1208,8 +1226,9 @@ function clearM3Direction(id) {
 
 function bindM3Button(el, id, oppId, getBits, cfg) {
   const modeType = cfg.mode || "hold";
+  bindAndroidMotorTouch(el, id);
   if (modeType === "hold") {
-    bindHoldButton(el, id, getBits, activeAux, false);
+    bindHoldButton(el, id, getBits, activeAux, false, () => clearM3Direction(oppId));
     return;
   }
   el.addEventListener("pointerdown", (e) => {
@@ -1223,6 +1242,7 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
         activeAux.set(id, getBits());
         el.classList.add("active");
       }
+      logBle(`M3 ${id} 鎖定${activeAux.has(id) ? "開啟" : "關閉"}`, pressedAt);
       if (navigator.vibrate) navigator.vibrate(12);
       updateTxUI();
       sendByte(computeMasks().combined, true, true, pressedAt);
@@ -1231,19 +1251,24 @@ function bindM3Button(el, id, oppId, getBits, cfg) {
     if (modeType === "pulse") {
       clearM3Direction(id);
       clearM3Direction(oppId);
-      activeAux.set(id, getBits());
+      const bits = getBits();
+      activeAux.set(id, bits);
       el.classList.add("active");
       if (navigator.vibrate) navigator.vibrate(12);
       updateTxUI();
-      sendByte(computeMasks().combined, true, true, pressedAt);
       const ms = Math.max(20, Math.min(5000, Number(cfg.pulseMs) || 250));
-      m3Timers.set(id, setTimeout(() => {
-        m3Timers.delete(id);
-        activeAux.delete(id);
-        el.classList.remove("active");
+      const label = `M3 脈衝 ${id}`;
+      const release = () => {
+        clearM3Direction(id);
         updateTxUI();
-        sendByte(computeMasks().combined, true, true);
-      }, ms));
+        sendByte(computeMasks().combined, true, true, null, null, pulse);
+      };
+      logBle(`${label} 按下，設定 ${ms} ms`, pressedAt);
+      const pulse = makeTimedPulse(label, ms, release);
+      pulse.id = id;
+      pulse.bits = bits;
+      m3Pulse = pulse;
+      if (!sendByte(computeMasks().combined, true, true, pressedAt, pulse)) release();
     }
   });
 }
@@ -1270,9 +1295,9 @@ function makePadBtn(label, sub, id, getBits, targetMap, allowNudge = false, extr
 }
 
 function renderStage() {
-  clearM3Timers();
-  clearAllDriveHolds();
-  driveHoldCancelers.clear();
+  clearM3Pulse();
+  clearAllHolds();
+  holdCancelers.clear();
   clearBrake();
   m3Buttons.clear();
   activeDrive.clear();
@@ -1401,8 +1426,8 @@ function setBleDot(state) {
 
 function emergencyStop(pressedAt = null, reason = "按下急停") {
   if (txChar) logBle(reason, pressedAt ?? performance.now());
-  clearM3Timers();
-  clearAllDriveHolds();
+  clearM3Pulse();
+  clearAllHolds();
   clearBrake();
   activeDrive.clear();
   activeAux.clear();
@@ -1443,8 +1468,8 @@ function cleanup() {
   if (timerId) { clearInterval(timerId); timerId = null; }
   if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-  clearM3Timers();
-  clearAllDriveHolds();
+  clearM3Pulse();
+  clearAllHolds();
   clearBrake();
   txChar = null;
   txMethod = null;

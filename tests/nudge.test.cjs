@@ -85,6 +85,16 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0, 
   run("txChar = char; uiSettings.nudgeMs = 20; bindHoldButton(button, 'forward', () => 5, activeDrive, true)");
   return {
     advance, run, writes, touchStartPassive: button.touchStartPassive,
+    m3Button(id, mode, pulseMs = 20) {
+      const make = run("(id, mode, pulseMs) => makeM3Btn(id, id === 'm3p' ? 'm3n' : 'm3p', () => keyMap[id], { mode, pulseMs }, id)");
+      const btn = make(id, mode, pulseMs);
+      return (type) => {
+        const event = new Event(type, { cancelable: true });
+        Object.defineProperty(event, "timeStamp", { value: now });
+        btn.listeners[type]?.(event);
+        return event.defaultPrevented;
+      };
+    },
     stall(ms) { now += ms; },
     notify(value) {
       char.value = value;
@@ -100,6 +110,71 @@ function controller({ supportsFast = true, confirmed = () => 0, fast = () => 0, 
     },
   };
 }
+
+test("Android 的 M3 正反轉都從藍牙寫入起計 20 ms，停止時保留車輪和 M4", async () => {
+  for (const [id, bits] of [["m3p", 0x10], ["m3n", 0x20]]) {
+    const app = controller({ userAgent: "Android", confirmed: () => 80 });
+    app.run("activeDrive.set('forward', 5); activeAux.set('m4p', 64); sendByte(computeMasks().combined)");
+    const press = app.m3Button(id, "pulse");
+    await app.advance(3);
+    press("pointerdown");
+    assert.equal(press("touchstart"), true);
+    await app.advance(3);
+    press("pointerup");
+    await app.advance(95);
+    assert.deepEqual(app.writes, [[0, 0x45, "confirmed"], [80, 0x45 | bits, "fast"], [100, 0x45, "fast"]]);
+    assert.match(app.run("bleReport()"), /M3 脈衝 m3[pn] 圖表 .*設定 20 ms，寫入間隔 20\.0 ms/);
+  }
+});
+
+test("M3 轉向會取消輪候中的舊脈衝，其他馬達的排隊指令亦不會重開舊方向", async () => {
+  const app = controller({ confirmed: () => 80 });
+  const forward = app.m3Button("m3p", "pulse");
+  const reverse = app.m3Button("m3n", "pulse");
+  app.run("pumpTx()");
+  forward("pointerdown");
+  app.run("activeAux.set('m4p', 64); sendByte(computeMasks().combined, true, true)");
+  reverse("pointerdown");
+  await app.advance(180);
+  assert.ok(app.writes.every(([, byte]) => !(byte & 0x10)));
+  const start = app.writes.find(([_, byte]) => byte === 0x60);
+  assert.ok(start);
+  assert.ok(app.writes.some(([at, byte]) => at === start[0] + 20 && byte === 0x40));
+});
+
+test("M3 鎖定在第二下停止，按住短撳沿用 70 ms 保底，長撳放手即停", async () => {
+  const app = controller({ userAgent: "Android" });
+  const toggle = app.m3Button("m3p", "toggle");
+  const hold = app.m3Button("m3n", "hold");
+  toggle("pointerdown");
+  assert.equal(toggle("touchstart"), true);
+  toggle("pointerup");
+  await app.advance(30);
+  toggle("pointerdown");
+  await app.advance(5);
+  hold("pointerdown");
+  assert.equal(hold("touchstart"), true);
+  await app.advance(5);
+  hold("pointerup");
+  await app.advance(90);
+  hold("pointerdown");
+  await app.advance(100);
+  hold("pointerup");
+  const changes = app.writes.filter(([, byte], i, all) => !i || byte !== all[i - 1][1]);
+  assert.deepEqual(changes.map(([at, byte]) => [at, byte]), [
+    [0, 0x10], [30, 0], [35, 0x20], [105, 0], [130, 0x20], [230, 0],
+  ]);
+});
+
+test("M3 的藍牙寫入卡住時，診斷保留 20 ms 到期及較遲的停止時間", async () => {
+  const app = controller({ supportsFast: false, confirmed: (byte) => byte === 0x10 ? 210 : 0 });
+  app.m3Button("m3p", "pulse")("pointerdown");
+  await app.advance(210);
+  assert.deepEqual(app.writes, [[0, 0x10, "confirmed"], [210, 0, "confirmed"]]);
+  const report = app.run("bleReport()");
+  assert.match(report, /M3 脈衝 m3p 計時到期，預定 \+20\.0 ms，計時偏差 0\.0 ms，寫入中=true/);
+  assert.match(report, /設定 20 ms，寫入間隔 210\.0 ms，超出 190\.0 ms/);
+});
 
 test("Android 微動處理可取消觸控，短按只送一次方向", async () => {
   const app = controller({ userAgent: "Mozilla/5.0 (Linux; Android 10) Chrome/158.0.0.0 Mobile" });
